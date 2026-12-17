@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit tests + lint (agent, toolserver)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        package: [agent, sandbox/toolserver]
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Test and lint
+        working-directory: ${{ matrix.package }}
+        run: |
+          uv sync --locked
+          uv run python -m pytest -q
+          uv run ruff check .
+          uv run ruff format --check .
+
+  integration:
+    name: sandbox against the demo shop (real Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: just
+      - name: Configure the lab
+        run: |
+          cp target.example.yaml target.yaml
+          cp .env.credentials.example .env.credentials
+          python3 -c "import secrets;print('SANDBOX_TOKEN=' + secrets.token_urlsafe(32))" > .env
+      - name: Build images
+        run: |
+          docker compose build sandbox
+          docker compose --profile demo build demo-shop
+          docker compose --profile cli build agent
+      - name: Start the demo shop and the sandbox
+        run: just demo
+      - name: Sandbox health, auth and firewall
+        run: |
+          docker compose run --rm --no-deps -e CLAUDE_CODE_OAUTH_TOKEN=ci-placeholder agent check
+      - name: Browser, guard and suite runner
+        run: just test-integration
+      - name: Sandbox logs
+        if: failure()
+        run: docker compose logs sandbox demo-shop

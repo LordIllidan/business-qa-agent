@@ -1,0 +1,42 @@
+# Copy to target.yaml and edit. Single source of truth for what the agent may test: the sandbox
+# firewall, the browser's request router, the action guard and the agent prompt are built from it.
+name: demo-shop
+# Language of the business documents (test scope, test cases, defects): pl or en.
+language: pl
+
+targets:
+  # Demo application in the compose network (`just demo`):
+  - url: http://demo-shop:8080
+    notes: Sklep z gadżetami firmowymi; wymagania w demo/docs/requirements.md (DOCS_DIR)
+  # Application running on your machine:
+  # - url: http://host.docker.internal:4200
+
+# Extra hosts or CIDRs the browser may reach (e.g. a separate API or SSO host).
+hosts: []
+
+# Never opened (prefix match on the URL path).
+exclude_paths: []
+
+# Clicks on elements whose accessible name/locator matches are blocked (regex).
+forbidden_actions:
+  - "(?i)usuń wszystkie"
+  - "(?i)delete all"
+
+# Test accounts. Passwords: variables from .env.credentials (sandbox only).
+accounts:
+  - role: customer
+    username: anna@example.test
+    password_env: QA_CUSTOMER_PASSWORD
+  - role: admin
+    username: admin@example.test
+    password_env: QA_ADMIN_PASSWORD
+
+# Optional: what this run should concentrate on (a release, a module, a change).
+focus: ""
+
+rules: |
+  Instancja testowa z danymi jednorazowymi. Tworzenie zamówień jest dozwolone.
+  Nie anuluj zamówień, których nie utworzyłeś.
+
+limits:
+  actions_per_minute: 120

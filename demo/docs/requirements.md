@@ -1,0 +1,47 @@
+# Demo Shop: wymagania biznesowe
+
+Sklep internetowy z gadżetami firmowymi. Dokument jest źródłem oczekiwanych zachowań dla testów.
+
+## Role
+
+- **Klient**: przegląda produkty, kupuje, widzi swoje zamówienia.
+- **Administrator**: widzi wszystkie zamówienia i może je anulować.
+- Gość (niezalogowany) widzi tylko listę produktów; próba dodania do koszyka prowadzi do logowania.
+
+## US-1 Logowanie
+
+- Logowanie e-mailem i hasłem. Błędne dane: komunikat „Nieprawidłowy e-mail lub hasło.”, bez
+  wskazywania, które pole jest błędne.
+- Po zalogowaniu użytkownik wraca na stronę, z której został przekierowany do logowania.
+
+## US-2 Koszyk
+
+- Dodanie produktu zwiększa jego ilość w koszyku o 1.
+- Ilość pozycji: od 1 do 10 sztuk. Wartości spoza zakresu są odrzucane z komunikatem.
+- Usunięcie ostatniej pozycji opróżnia koszyk (również z rabatów).
+
+## US-3 Kody rabatowe
+
+- Kod `RABAT10` obniża wartość produktów o 10%.
+- Kod można zastosować **tylko raz** na zamówienie; ponowne użycie nie zmienia kwoty.
+- Nieznany kod: komunikat „Nieprawidłowy kod rabatowy.”.
+
+## US-4 Zamówienie
+
+- Wymagane: imię i nazwisko, ulica, kod pocztowy w formacie `00-000`, miasto, sposób dostawy,
+  akceptacja regulaminu. Błędy są pokazywane przy polach, a wpisane dane zostają w formularzu.
+- Dostawa: kurier 15,00 zł, paczkomat 9,99 zł, odbiór osobisty 0 zł.
+- **Darmowa dostawa kurierem od 200,00 zł** wartości produktów (po rabacie), włącznie z kwotą 200,00 zł.
+- Po złożeniu zamówienia klient widzi potwierdzenie z numerem, kosztem dostawy i sumą, a koszyk
+  jest pusty.
+
+## US-5 Moje zamówienia
+
+- Klient widzi wyłącznie swoje zamówienia. Cudze zamówienie (np. zmiana numeru w adresie) daje
+  „Nie ma takiego zamówienia.”.
+
+## US-6 Panel administratora
+
+- Lista wszystkich zamówień z klientem, kwotą i statusem.
+- Zamówienie w statusie „Nowe” można anulować; status zmienia się na „Anulowane”.
+- Klient nie ma dostępu do panelu (komunikat „Ta strona jest tylko dla administratora.”).

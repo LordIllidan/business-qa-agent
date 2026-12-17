@@ -1,0 +1,15 @@
+.env
+.env.credentials
+target.yaml
+runs/*
+!runs/.gitkeep
+empty-docs/*
+!empty-docs/.gitkeep
+empty-source/*
+!empty-source/.gitkeep
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+compose.override.yaml
