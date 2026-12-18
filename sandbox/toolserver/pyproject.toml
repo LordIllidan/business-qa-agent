@@ -1,0 +1,44 @@
+[project]
+name = "toolserver"
+version = "0.1.0"
+description = "MCP tool server: browser (Playwright) and regression suite runner for the QA agent"
+requires-python = ">=3.12"
+dependencies = [
+  "mcp>=2.3,<3",
+  "uvicorn>=0.30",
+  "pyyaml>=6",
+  "playwright==1.66.0",
+  # The generated suite runs with this interpreter (see suite-template/requirements.txt).
+  "pytest==9.2.0",
+  "pytest-playwright==0.10.0",
+]
+
+[project.scripts]
+toolserver = "toolserver.server:main"
+
+[dependency-groups]
+dev = ["pytest-asyncio>=1.0", "ruff>=0.8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/toolserver"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: needs Chromium and the demo shop (run inside the sandbox image, see justfile)"]
+addopts = "-m 'not integration' -p no:playwright"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S"]
+ignore = ["S101", "S603"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]

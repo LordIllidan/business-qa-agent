@@ -1,0 +1,89 @@
+# business-qa-agent lab. Usage: see README.md / justfile.
+#   docker compose --profile demo up -d demo-shop   # optional practice application
+#   docker compose up -d sandbox                    # browser + suite runner (firewalled to the target)
+#   docker compose run --rm agent run               # run the agent
+
+name: business-qa-agent
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  # Needed only by the entrypoint (firewall + dropping to an unprivileged user);
+  # removed from the bounding set before the main process starts.
+  cap_add: [NET_ADMIN, NET_RAW, SETUID, SETGID, SETPCAP]
+  pids_limit: 1024
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  networks: [lab]
+
+services:
+  sandbox:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: sandbox/Dockerfile
+    image: business-qa-agent/sandbox:dev
+    environment:
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:?set SANDBOX_TOKEN in .env}
+      QA_LOCALE: ${QA_LOCALE:-pl-PL}
+    # Test account passwords live only here; the agent sees ${secret:<role>} placeholders.
+    env_file:
+      - path: .env.credentials
+        required: false
+    volumes:
+      - ${TARGET_FILE:-./target.yaml}:/config/target.yaml:ro
+      - ./runs:/out
+    tmpfs:
+      - /tmp:size=1g
+    shm_size: 1g
+    mem_limit: 4g
+    cpus: 4
+
+  agent:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+    image: business-qa-agent/agent:dev
+    profiles: [cli]
+    depends_on:
+      sandbox:
+        condition: service_healthy
+    environment:
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:?set SANDBOX_TOKEN in .env}
+      SANDBOX_URL: http://sandbox:8000/mcp
+      QA_MODEL: ${QA_MODEL:-}
+      QA_EFFORT: ${QA_EFFORT:-}
+      QA_CONCURRENCY: ${QA_CONCURRENCY:-1}
+      QA_MAX_FEATURES: ${QA_MAX_FEATURES:-8}
+      QA_REPEAT: ${QA_REPEAT:-2}
+      EGRESS_ALLOW: ${EGRESS_ALLOW:-}
+    volumes:
+      - ${TARGET_FILE:-./target.yaml}:/config/target.yaml:ro
+      - ${DOCS_DIR:-./empty-docs}:/docs:ro
+      - ${SOURCE_DIR:-./empty-source}:/source:ro
+      - ./runs:/out
+    mem_limit: 4g
+    cpus: 2
+
+  # Practice application with deliberate defects (demo/docs/requirements.md).
+  demo-shop:
+    build:
+      context: .
+      dockerfile: demo/Dockerfile
+    image: business-qa-agent/demo-shop:dev
+    profiles: [demo]
+    environment:
+      DEMO_CUSTOMER_PASSWORD: ${QA_CUSTOMER_PASSWORD:-Klient123!}
+      DEMO_ADMIN_PASSWORD: ${QA_ADMIN_PASSWORD:-Admin123!}
+    ports:
+      - 127.0.0.1:8080:8080
+    networks: [lab]
+    mem_limit: 256m
+
+networks:
+  lab:
+    driver: bridge
