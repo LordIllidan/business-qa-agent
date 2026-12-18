@@ -8,7 +8,11 @@ it automates.
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt && playwright install chromium
 export QA_CUSTOMER_USERNAME=... QA_CUSTOMER_PASSWORD=...   # one pair per role in target.yaml
+export QA_MAILBOX_URL=http://localhost:8025                # optional: e-mail checks (Mailpit)
 pytest --base-url http://localhost:8080
 ```
 
 Copy this directory into the application's repository to keep it as a regression suite in CI.
+
+Fixtures (`conftest.py`): `account(role)` credentials, `unique(prefix)` collision-free test data,
+`cleanup(fn, *args)` teardown actions, `mailbox` e-mail checks (`wait_for(to=..., subject=...)`).

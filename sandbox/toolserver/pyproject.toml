@@ -8,6 +8,8 @@ dependencies = [
   "uvicorn>=0.30",
   "pyyaml>=6",
   "playwright==1.66.0",
+  # Text preview of downloaded PDFs (browser_download).
+  "pypdf>=6",
   # The generated suite runs with this interpreter (see suite-template/requirements.txt).
   "pytest==9.2.0",
   "pytest-playwright==0.10.0",

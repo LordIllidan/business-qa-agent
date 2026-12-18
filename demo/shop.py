@@ -1,17 +1,29 @@
 """Demo shop: a small business application to practise on (standard library only).
 
-It implements docs/requirements.md - with a few deliberate defects, so a run has something
-to find. Do not fix them: the CI demo and the README rely on them. State is in memory.
+It implements docs/requirements.md - with deliberate defects, so a run has something to find.
+DEMO_DEFECTS (comma list, default D1,D2,D3) selects which ones are active; defects.yaml next to
+this file is the catalogue the evaluator scores a run against. Do not fix them: the CI demo and
+the README rely on them. State is in memory.
+
+Optional: DEMO_SMTP_HOST/DEMO_SMTP_PORT send order confirmations by e-mail (Mailpit in the lab),
+DEMO_RESET_TOKEN enables POST /__reset (carts and orders back to empty) for the QA sandbox.
 """
 
 from __future__ import annotations
 
+import csv
+import hmac
 import html
+import io
+import itertools
 import os
 import re
 import secrets
+import smtplib
+import sys
 from dataclasses import dataclass, field
 from decimal import Decimal
+from email.message import EmailMessage
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +39,14 @@ DELIVERY = {"kurier": ("Kurier", Decimal("15.00")), "paczkomat": ("Paczkomat", D
 FREE_COURIER_FROM = Decimal("200.00")
 DISCOUNTS = {"RABAT10": Decimal("0.10")}
 POSTAL_RE = re.compile(r"^\d{2}-\d{3}$")
+LENIENT_POSTAL_RE = re.compile(r"^\d{2}-?\d{3}$")
+DEFECTS = {d.strip().upper() for d in os.environ.get("DEMO_DEFECTS", "D1,D2,D3").split(",") if d.strip()}
+MAX_QUANTITY = 10
+
+
+def defect(defect_id: str) -> bool:
+    """True when the deliberate defect is active (see defects.yaml)."""
+    return defect_id in DEFECTS
 
 
 @dataclass
@@ -47,7 +67,9 @@ class Cart:
 
     def total(self) -> Decimal:
         total = self.subtotal()
-        for code in self.discounts:  # DEFECT 1: a code applied twice discounts twice
+        # D1: a code applied twice discounts twice (the fix keeps each code once).
+        codes = self.discounts if defect("D1") else list(dict.fromkeys(self.discounts))
+        for code in codes:
             total -= (total * DISCOUNTS[code]).quantize(Decimal("0.01"))
         return total
 
@@ -70,11 +92,13 @@ class Order:
 
 USERS = {
     "anna@example.test": User("anna@example.test", os.environ.get("DEMO_CUSTOMER_PASSWORD", "Klient123!"), "Anna Nowak"),
+    "jan@example.test": User("jan@example.test", os.environ.get("DEMO_CUSTOMER2_PASSWORD", "Klient456!"), "Jan Kowalski"),
     "admin@example.test": User("admin@example.test", os.environ.get("DEMO_ADMIN_PASSWORD", "Admin123!"), "Administrator", True),
 }
 SESSIONS: dict[str, str] = {}
 CARTS: dict[str, Cart] = {}
 ORDERS: list[Order] = []
+ORDER_IDS = itertools.count(1001)  # never reused, also not after /__reset
 
 STYLE = """
 body{font-family:system-ui,sans-serif;max-width:860px;margin:1rem auto;padding:0 1rem;color:#222}
@@ -86,6 +110,42 @@ table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #eee;pad
 
 def money(value: Decimal) -> str:
     return f"{value:.2f} zł".replace(".", ",")
+
+
+def send_confirmation(order: Order) -> None:
+    """E-mail the order confirmation (US-7) when an SMTP host is configured; never breaks checkout."""
+    host = os.environ.get("DEMO_SMTP_HOST")
+    if not host:
+        return
+    lines = "\n".join(f"- {PRODUCTS[p][0]} × {q}: {money(PRODUCTS[p][1] * q)}" for p, q in order.lines)
+    total = order.goods if defect("D6") else order.total  # D6: the e-mail total omits delivery
+    message = EmailMessage()
+    message["From"] = "sklep@demo-shop.test"
+    message["To"] = order.email
+    message["Subject"] = f"Potwierdzenie zamówienia nr {order.id}"
+    message.set_content(
+        f"Dziękujemy za zamówienie nr {order.id}.\n\n{lines}\n\nProdukty: {money(order.goods)}\n"
+        f"Dostawa ({order.delivery}): {money(order.delivery_cost)}\nRazem: {money(total)}\n"
+        f"Adres: {order.address}\n"
+    )
+    try:
+        with smtplib.SMTP(host, int(os.environ.get("DEMO_SMTP_PORT", "1025")), timeout=5) as smtp:
+            smtp.send_message(message)
+    except OSError as exc:
+        print(f"demo shop: e-mail for order {order.id} not sent: {exc}", file=sys.stderr, flush=True)
+
+
+def confirmation_csv(order: Order) -> bytes:
+    """CSV confirmation (US-7): Polish Excel style - `;` separator, decimal comma, UTF-8 BOM."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter=";", lineterminator="\r\n")
+    writer.writerow(["produkt", "ilość", "cena", "wartość"])
+    for product, quantity in order.lines:
+        name, price = PRODUCTS[product]
+        writer.writerow([name, quantity, f"{price:.2f}".replace(".", ","), f"{price * quantity:.2f}".replace(".", ",")])
+    writer.writerow([f"Dostawa ({order.delivery})", "", "", f"{order.delivery_cost:.2f}".replace(".", ",")])
+    writer.writerow(["Razem", "", "", f"{order.total:.2f}".replace(".", ",")])
+    return ("\ufeff" + buffer.getvalue()).encode("utf-8")
 
 
 def page(title: str, body: str, user: User | None) -> bytes:
@@ -158,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
             routes[path]()
         elif match := re.fullmatch(r"/orders/(\d+)", path):
             self.order(int(match.group(1)))
+        elif match := re.fullmatch(r"/orders/(\d+)\.csv", path):
+            self.order_csv(int(match.group(1)))
         else:
             self.send(page("Nie znaleziono", "<p>Strona nie istnieje.</p>", self.user()), HTTPStatus.NOT_FOUND)
 
@@ -171,6 +233,7 @@ class Handler(BaseHTTPRequestHandler):
             "/checkout": self.checkout,
             "/admin/cancel": self.admin_cancel,
             "/admin/purge": self.admin_purge,
+            "/__reset": self.reset,
         }
         handler = routes.get(urlsplit(self.path).path)
         if handler:
@@ -199,6 +262,8 @@ class Handler(BaseHTTPRequestHandler):
         sid = secrets.token_urlsafe(16)
         SESSIONS[sid] = user.email
         target = data.get("next") or "/products"
+        if defect("D7"):  # D7: the user always lands on the product list
+            target = "/products"
         self.redirect(target if target.startswith("/") else "/products", {"Set-Cookie": f"sid={sid}; HttpOnly; Path=/; SameSite=Lax"})
 
     def logout(self) -> None:
@@ -221,7 +286,7 @@ class Handler(BaseHTTPRequestHandler):
         product = self.form().get("product", "")
         if product in PRODUCTS:
             cart = CARTS.setdefault(user.email, Cart())
-            cart.items[product] = min(cart.items.get(product, 0) + 1, 10)
+            cart.items[product] = min(cart.items.get(product, 0) + 1, MAX_QUANTITY)
         self.redirect("/cart")
 
     def cart(self, message: str = "", error: str = "") -> None:
@@ -269,7 +334,10 @@ class Handler(BaseHTTPRequestHandler):
         if quantity < 1:
             self.cart(error="Ilość musi wynosić co najmniej 1.")
             return
-        # DEFECT 2: the requirement caps a line at 10 items; the check is missing.
+        # D2: the requirement caps a line at 10 items; with the defect the check is missing.
+        if quantity > MAX_QUANTITY and not defect("D2"):
+            self.cart(error=f"Ilość nie może przekraczać {MAX_QUANTITY} sztuk.")
+            return
         if data.get("product") in cart.items:
             cart.items[data["product"]] = quantity
         self.cart(message="Zaktualizowano koszyk.")
@@ -280,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         cart = CARTS.setdefault(user.email, Cart())
         cart.items.pop(self.form().get("product", ""), None)
-        if not cart.items:
+        if not cart.items and not defect("D8"):  # D8: discount codes survive an emptied cart
             cart.discounts.clear()
         self.redirect("/cart")
 
@@ -340,7 +408,8 @@ class Handler(BaseHTTPRequestHandler):
         for name, label in (("name", "Imię i nazwisko"), ("street", "Ulica"), ("city", "Miasto")):
             if len(data.get(name, "")) < 2:
                 errors[name] = f"Pole {label} jest wymagane."
-        if not POSTAL_RE.match(data.get("postal", "")):
+        postal_re = LENIENT_POSTAL_RE if defect("D4") else POSTAL_RE  # D4: "00000" passes
+        if not postal_re.match(data.get("postal", "")):
             errors["postal"] = "Kod pocztowy musi mieć format 00-000."
         if data.get("delivery") not in DELIVERY:
             errors["delivery"] = "Wybierz sposób dostawy."
@@ -351,10 +420,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         goods = cart.total()
         delivery_name, cost = DELIVERY[data["delivery"]]
-        if data["delivery"] == "kurier" and goods > FREE_COURIER_FROM:  # DEFECT 3: should be >=
+        free = goods > FREE_COURIER_FROM if defect("D3") else goods >= FREE_COURIER_FROM  # D3: > instead of >=
+        if data["delivery"] == "kurier" and free:
             cost = Decimal("0")
         order = Order(
-            id=len(ORDERS) + 1001,
+            id=next(ORDER_IDS),
             email=user.email,
             lines=list(cart.items.items()),
             goods=goods,
@@ -364,6 +434,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         ORDERS.append(order)
         CARTS[user.email] = Cart()
+        send_confirmation(order)
         self.redirect(f"/orders/{order.id}")
 
     def order_html(self, order: Order) -> str:
@@ -373,17 +444,40 @@ class Handler(BaseHTTPRequestHandler):
             f"<p>Produkty: {money(order.goods)}</p><p>Dostawa ({order.delivery}): "
             f"<span data-testid='delivery-cost'>{money(order.delivery_cost)}</span></p>"
             f"<p>Razem: <strong data-testid='order-total'>{money(order.total)}</strong></p><p>Adres: {html.escape(order.address)}</p>"
+            f'<p><a href="/orders/{order.id}.csv" download>Pobierz potwierdzenie (CSV)</a></p>'
+        )
+
+    def visible_order(self, user: User, order_id: int) -> Order | None:
+        # D5: any logged-in customer can open any order by its number.
+        return next(
+            (o for o in ORDERS if o.id == order_id and (o.email == user.email or user.admin or defect("D5"))), None
         )
 
     def order(self, order_id: int) -> None:
         user = self.require_user()
         if not user:
             return
-        order = next((o for o in ORDERS if o.id == order_id and (o.email == user.email or user.admin)), None)
+        order = self.visible_order(user, order_id)
         if not order:
             self.send(page("Nie znaleziono", "<p>Nie ma takiego zamówienia.</p>", user), HTTPStatus.NOT_FOUND)
             return
         self.send(page(f"Zamówienie nr {order.id}", '<p class="ok" role="status">Dziękujemy za zamówienie.</p>' + self.order_html(order), user))
+
+    def order_csv(self, order_id: int) -> None:
+        user = self.require_user()
+        if not user:
+            return
+        order = self.visible_order(user, order_id)
+        if not order:
+            self.send(page("Nie znaleziono", "<p>Nie ma takiego zamówienia.</p>", user), HTTPStatus.NOT_FOUND)
+            return
+        body = confirmation_csv(order)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="zamowienie-{order.id}.csv"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def orders(self) -> None:
         user = self.require_user()
@@ -434,6 +528,19 @@ class Handler(BaseHTTPRequestHandler):
                 order.status = "Anulowane"
         self.redirect("/admin/orders")
 
+    def reset(self) -> None:
+        """Test hook: empty carts and orders (users and sessions stay). Off unless DEMO_RESET_TOKEN is set."""
+        if not os.environ.get("DEMO_RESET_TOKEN"):
+            self.send(page("Nie znaleziono", "", self.user()), HTTPStatus.NOT_FOUND)
+            return
+        if not _reset_authorized(self):
+            self.send(b"", HTTPStatus.UNAUTHORIZED)
+            return
+        CARTS.clear()
+        ORDERS.clear()
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.end_headers()
+
     def admin_purge(self) -> None:
         if not self.require_admin():
             return
@@ -441,9 +548,15 @@ class Handler(BaseHTTPRequestHandler):
         self.redirect("/admin/orders")
 
 
+def _reset_authorized(handler: Handler) -> bool:
+    token = os.environ.get("DEMO_RESET_TOKEN", "")
+    given = handler.headers.get("Authorization", "")
+    return bool(token) and hmac.compare_digest(given.encode(), f"Bearer {token}".encode())
+
+
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
-    print(f"demo shop on :{port}", flush=True)
+    print(f"demo shop on :{port}, active defects: {','.join(sorted(DEFECTS)) or 'none'}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()  # noqa: S104 - container
 
 

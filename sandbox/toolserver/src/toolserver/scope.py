@@ -21,6 +21,20 @@ from urllib.parse import urlsplit
 import yaml
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+@dataclass(frozen=True)
+class ResetHook:
+    """HTTP request that brings the application back to a known state (operator-configured)."""
+
+    url: str
+    method: str = "POST"
+    token_env: str | None = None
+
+    def token(self, env: dict[str, str] | None = None) -> str | None:
+        source = os.environ if env is None else env
+        return source.get(self.token_env) if self.token_env else None
 
 
 @dataclass(frozen=True)
@@ -28,6 +42,9 @@ class Account:
     role: str
     username: str
     password_env: str | None = None
+    # Unique handle of this account (pools: several accounts per role). Defaults to the role for
+    # the first account of a role and `<role>-<n>` for the n-th one.
+    id: str = ""
 
     @property
     def env_key(self) -> str:
@@ -49,6 +66,8 @@ class Scope:
     forbidden_actions: list[re.Pattern[str]] = field(default_factory=list)
     accounts: list[Account] = field(default_factory=list)
     actions_per_minute: int = 120
+    reset: ResetHook | None = None
+    mailbox_url: str | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> Scope:
@@ -66,11 +85,23 @@ class Scope:
             scope._add(str(entry))
         scope.exclude_paths = [str(p) for p in data.get("exclude_paths") or []]
         scope.forbidden_actions = [re.compile(str(p)) for p in data.get("forbidden_actions") or []]
-        scope.accounts = [
-            Account(role=str(a["role"]), username=str(a["username"]), password_env=a.get("password_env"))
-            for a in data.get("accounts") or []
-        ]
+        scope.accounts = _accounts(data.get("accounts") or [])
         scope.actions_per_minute = int((data.get("limits") or {}).get("actions_per_minute", 120))
+        reset = data.get("reset")
+        if reset:
+            url = str(reset["url"])
+            scope.reset = ResetHook(
+                url=scope.base_url + url if url.startswith("/") else url,
+                method=str(reset.get("method", "POST")).upper(),
+                token_env=reset.get("token_env"),
+            )
+        mailbox = data.get("mailbox")
+        if mailbox:
+            scope.mailbox_url = str(mailbox["url"]).rstrip("/")
+            host = urlsplit(scope.mailbox_url).hostname
+            if not host:
+                raise ValueError(f"mailbox url without host: {scope.mailbox_url!r}")
+            scope._add(host)
         return scope
 
     def _add(self, entry: str) -> None:
@@ -80,8 +111,11 @@ class Scope:
         except ValueError:
             self.hostnames.add(entry.rstrip("."))
 
-    def account(self, role: str) -> Account | None:
-        return next((a for a in self.accounts if a.role == role), None)
+    def account(self, key: str) -> Account | None:
+        """Account by id, or the first account of a role."""
+        return next((a for a in self.accounts if a.id == key), None) or next(
+            (a for a in self.accounts if a.role == key), None
+        )
 
     def resolve(self) -> list[IPNetwork]:
         """Literal networks plus every address the scoped hostnames resolve to right now."""
@@ -112,6 +146,24 @@ class Scope:
 
     def excluded_path(self, path: str) -> str | None:
         return next((prefix for prefix in self.exclude_paths if path.startswith(prefix)), None)
+
+
+def _accounts(entries: list[dict]) -> list[Account]:
+    accounts: list[Account] = []
+    per_role: dict[str, int] = {}
+    for entry in entries:
+        role = str(entry["role"])
+        per_role[role] = per_role.get(role, 0) + 1
+        default = role if per_role[role] == 1 else f"{role}-{per_role[role]}"
+        account_id = str(entry.get("id") or default)
+        if not ACCOUNT_ID_RE.match(account_id):
+            raise ValueError(f"invalid account id {account_id!r}")
+        if any(a.id == account_id for a in accounts):
+            raise ValueError(f"duplicate account id {account_id!r}")
+        accounts.append(
+            Account(role=role, username=str(entry["username"]), password_env=entry.get("password_env"), id=account_id)
+        )
+    return accounts
 
 
 def main(argv: list[str]) -> int:

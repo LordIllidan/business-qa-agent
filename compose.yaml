@@ -1,5 +1,5 @@
 # business-qa-agent lab. Usage: see README.md / justfile.
-#   docker compose --profile demo up -d demo-shop   # optional practice application
+#   docker compose --profile demo up -d demo-shop   # optional practice application (+ mailpit)
 #   docker compose up -d sandbox                    # browser + suite runner (firewalled to the target)
 #   docker compose run --rm agent run               # run the agent
 
@@ -69,20 +69,47 @@ services:
     mem_limit: 4g
     cpus: 2
 
-  # Practice application with deliberate defects (demo/docs/requirements.md).
+  # Practice application with deliberate defects (demo/docs/requirements.md, demo/defects.yaml).
   demo-shop:
     build:
       context: .
       dockerfile: demo/Dockerfile
     image: business-qa-agent/demo-shop:dev
     profiles: [demo]
+    depends_on:
+      mailpit:
+        condition: service_healthy
     environment:
+      DEMO_DEFECTS: ${DEMO_DEFECTS:-D1,D2,D3}
       DEMO_CUSTOMER_PASSWORD: ${QA_CUSTOMER_PASSWORD:-Klient123!}
+      DEMO_CUSTOMER2_PASSWORD: ${QA_CUSTOMER2_PASSWORD:-Klient456!}
       DEMO_ADMIN_PASSWORD: ${QA_ADMIN_PASSWORD:-Admin123!}
+      DEMO_RESET_TOKEN: ${QA_RESET_TOKEN:-demo-reset-token}
+      DEMO_SMTP_HOST: mailpit
+      DEMO_SMTP_PORT: "1025"
     ports:
       - 127.0.0.1:8080:8080
     networks: [lab]
     mem_limit: 256m
+
+  # Test mailbox: the demo shop sends order confirmations here; the sandbox reads them through
+  # the Mailpit API (target.yaml `mailbox`). Web UI: http://localhost:8025
+  mailpit:
+    image: axllent/mailpit:v1.27
+    profiles: [demo]
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+      MP_MAX_MESSAGES: "2000"
+    ports:
+      - 127.0.0.1:8025:8025
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [lab]
+    mem_limit: 128m
 
 networks:
   lab:

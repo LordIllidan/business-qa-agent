@@ -34,6 +34,7 @@ Sklep internetowy z gadżetami firmowymi. Dokument jest źródłem oczekiwanych 
 - **Darmowa dostawa kurierem od 200,00 zł** wartości produktów (po rabacie), włącznie z kwotą 200,00 zł.
 - Po złożeniu zamówienia klient widzi potwierdzenie z numerem, kosztem dostawy i sumą, a koszyk
   jest pusty.
+- Kody pocztowe w innym formacie (np. `00000`, `0-0000`) są odrzucane.
 
 ## US-5 Moje zamówienia
 
@@ -45,3 +46,12 @@ Sklep internetowy z gadżetami firmowymi. Dokument jest źródłem oczekiwanych 
 - Lista wszystkich zamówień z klientem, kwotą i statusem.
 - Zamówienie w statusie „Nowe” można anulować; status zmienia się na „Anulowane”.
 - Klient nie ma dostępu do panelu (komunikat „Ta strona jest tylko dla administratora.”).
+
+## US-7 Potwierdzenia zamówienia
+
+- Po złożeniu zamówienia klient dostaje e-mail „Potwierdzenie zamówienia nr <numer>” z listą
+  produktów, sposobem i kosztem dostawy oraz kwotą „Razem” **z kosztem dostawy** (tą samą co na
+  stronie zamówienia).
+- Na stronie zamówienia jest link „Pobierz potwierdzenie (CSV)”. Plik zawiera pozycje (produkt,
+  ilość, cena, wartość), wiersz dostawy i wiersz „Razem” z tymi samymi kwotami co strona zamówienia.
+- Potwierdzenie CSV może pobrać tylko właściciel zamówienia i administrator.

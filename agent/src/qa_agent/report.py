@@ -1,12 +1,12 @@
 """Deterministic report rendering (no LLM): app map, test scope, test cases, defects, summary.
 
 Files in runs/<run_id>/:
-    report.md         summary: what was tested, defects, suite stability, gaps, cost
-    app-map.md        features, roles, business rules (discovery + exploration)
-    test-scope.md     the test scope document with the test case list and traceability
+    report.md         summary: what was tested, defects, requirements, suite stability and quality, gaps, cost
+    app-map.md        features, journeys, roles, business rules, requirements (discovery + exploration)
+    test-scope.md     the test scope: traceability matrix, open questions, cases to review, test cases
     test-cases.json   test cases (machine-readable) / test-cases.csv (import into a test tool)
     defects.md        verified defects with reproduction steps and evidence
-    results.json      everything above as data, plus coverage, test data and sessions
+    results.json      everything above as data (also the input of `run --baseline` and `eval`)
     suite/            the regression suite (written by the sandbox)
 """
 
@@ -20,9 +20,19 @@ from pathlib import Path
 from typing import Any
 
 from .config import Engagement
+from .trace import (
+    STATUS_ORDER,
+    active_cases,
+    automated_by,
+    cases_to_review,
+    features_of,
+    merge_defects,
+    requirements_of,
+    scripts_of,
+    traceability,
+)
 
-SEVERITY_ORDER = {"blocker": 0, "critical": 1, "major": 2, "minor": 3, "trivial": 4}
-STATUS_ORDER = {"confirmed": 0, "unverified": 1, "not_reproducible": 2, "works_as_designed": 3}
+__all__ = ["merge_defects", "write_report"]
 
 TEXT = {
     "pl": {
@@ -34,6 +44,8 @@ TEXT = {
         "application": "Aplikacja",
         "summary": "Podsumowanie",
         "features": "Funkcje biznesowe",
+        "journeys": "Ścieżki end-to-end",
+        "spans": "Przebieg",
         "cases": "Przypadki testowe",
         "automated": "zautomatyzowane",
         "tests": "Testy regresyjne",
@@ -59,7 +71,34 @@ TEXT = {
         "risk": "Ryzyko",
         "entry_url": "Adres",
         "requirements": "Wymagania",
+        "requirement": "Wymaganie",
         "matrix": "Macierz funkcja × priorytet",
+        "trace": "Śledzenie wymagań",
+        "trace_hint": "Wymaganie → przypadki → testy → defekty. Wymaganie bez przypadku i bez wyłączenia to luka.",
+        "uncovered": "Wymagania bez przypadków testowych",
+        "excluded": "Wymagania wyłączone z zakresu",
+        "covered": "pokryte",
+        "met": "spełnione",
+        "questions": "Pytania do analityka",
+        "questions_hint": "Dokumenty milczą albo są niejednoznaczne. "
+        "Do czasu odpowiedzi testy przyjmują podane założenie.",
+        "question": "Pytanie",
+        "assumption": "Założenie",
+        "impact": "Wpływ",
+        "review": "Przypadki do potwierdzenia",
+        "review_hint": "Oczekiwany rezultat nie wynika z wymagań (zaobserwowane zachowanie albo wniosek agenta). "
+        "Test może utrwalać błąd: potwierdź albo popraw.",
+        "oracle": "Źródło oczekiwania",
+        "oracle_requirement": "wymaganie",
+        "oracle_observed": "zaobserwowane zachowanie",
+        "oracle_inferred": "wniosek agenta",
+        "st_excluded": "wyłączone",
+        "st_uncovered": "brak przypadków",
+        "st_manual": "tylko ręczne",
+        "st_not_run": "nieuruchomione",
+        "st_failing": "niespełnione",
+        "st_flaky": "niestabilne",
+        "st_passing": "spełnione",
         "feature": "Funkcja",
         "priority": "Priorytet",
         "kind": "Rodzaj",
@@ -78,10 +117,19 @@ TEXT = {
         "documents": "Dokumenty",
         "suite": "Uruchomienie zestawu: `suite/README.md`.",
         "stability": "Stabilność zestawu",
+        "lint": "Jakość zestawu (kontrola statyczna)",
+        "lint_ok": "bez błędów",
         "test": "Test",
         "status": "Status",
         "test_data": "Dane testowe utworzone w aplikacji",
         "notes": "Notatki",
+        "maintenance": "Utrzymanie zestawu",
+        "baseline": "Przebieg bazowy",
+        "baseline_failing": "testy czerwone na starcie",
+        "retired": "Wycofane przypadki",
+        "change": "Zmiana",
+        "file": "Plik",
+        "classification": "Klasyfikacja",
     },
     "en": {
         "report": "Test report",
@@ -92,6 +140,8 @@ TEXT = {
         "application": "Application",
         "summary": "Summary",
         "features": "Business features",
+        "journeys": "End-to-end journeys",
+        "spans": "Crosses",
         "cases": "Test cases",
         "automated": "automated",
         "tests": "Regression tests",
@@ -117,7 +167,33 @@ TEXT = {
         "risk": "Risk",
         "entry_url": "URL",
         "requirements": "Requirements",
+        "requirement": "Requirement",
         "matrix": "Feature × priority matrix",
+        "trace": "Requirement traceability",
+        "trace_hint": "Requirement → cases → tests → defects. A requirement without a case or an exclusion is a gap.",
+        "uncovered": "Requirements without test cases",
+        "excluded": "Requirements excluded from the scope",
+        "covered": "covered",
+        "met": "met",
+        "questions": "Questions for the analyst",
+        "questions_hint": "The documents are silent or ambiguous. Until answered, the tests use the stated assumption.",
+        "question": "Question",
+        "assumption": "Assumption",
+        "impact": "Impact",
+        "review": "Cases to confirm",
+        "review_hint": "The expected result does not come from a requirement (observed behaviour or the agent's "
+        "inference). The test may be locking in a bug: confirm or correct it.",
+        "oracle": "Oracle",
+        "oracle_requirement": "requirement",
+        "oracle_observed": "observed behaviour",
+        "oracle_inferred": "agent's inference",
+        "st_excluded": "excluded",
+        "st_uncovered": "no cases",
+        "st_manual": "manual only",
+        "st_not_run": "not run",
+        "st_failing": "not met",
+        "st_flaky": "flaky",
+        "st_passing": "met",
         "feature": "Feature",
         "priority": "Priority",
         "kind": "Kind",
@@ -136,36 +212,21 @@ TEXT = {
         "documents": "Documents",
         "suite": "How to run the suite: `suite/README.md`.",
         "stability": "Suite stability",
+        "lint": "Suite quality (static check)",
+        "lint_ok": "no errors",
         "test": "Test",
         "status": "Status",
         "test_data": "Test data created in the application",
         "notes": "Notes",
+        "maintenance": "Suite maintenance",
+        "baseline": "Baseline run",
+        "baseline_failing": "tests red at the start",
+        "retired": "Retired cases",
+        "change": "Change",
+        "file": "File",
+        "classification": "Classification",
     },
 }
-
-
-def features_of(state: dict[str, Any]) -> list[dict[str, Any]]:
-    merged: dict[str, dict[str, Any]] = {}
-    for feature in state.get("features", []):
-        merged[feature["id"]] = feature
-    return list(merged.values())
-
-
-def merge_defects(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """Join each verified defect with its verdict; confirmed first, then by severity."""
-    verdicts = {v["defect_id"]: v for v in state.get("verdicts", [])}
-    merged = [{**d, "verdict": verdicts[d["id"]]} for d in state.get("defects", []) if d["id"] in verdicts]
-    merged.sort(key=lambda d: (STATUS_ORDER[d["verdict"]["status"]], SEVERITY_ORDER[d["verdict"]["severity"]]))
-    return merged
-
-
-def automated_by(state: dict[str, Any]) -> dict[str, list[str]]:
-    """case id -> test files that automate it."""
-    files: dict[str, list[str]] = {}
-    for script in state.get("scripts", []):
-        for case_id in script["case_ids"]:
-            files.setdefault(case_id, []).append(script["file"])
-    return files
 
 
 def _bullets(items: list[str], none: str) -> list[str]:
@@ -180,24 +241,45 @@ def _section(title: str, items: list[str], none: str) -> list[str]:
     return [f"## {title}", "", *_bullets(items, none), ""]
 
 
+def _oracle(case: dict[str, Any], t: dict[str, str]) -> str:
+    oracle = case.get("oracle", "requirement")
+    note = f" ({case['oracle_note']})" if case.get("oracle_note") else ""
+    return t.get(f"oracle_{oracle}", oracle) + note
+
+
+def _feature_block(f: dict[str, Any], t: dict[str, str]) -> list[str]:
+    change = f" · {t['change']}: {f['change']}" if f.get("change") not in (None, "new") else ""
+    lines = [f"## {f['name']} (`{f['id']}`)", "", f["description"], ""]
+    if f.get("spans"):
+        lines.append(f"- {t['spans']}: {' → '.join(f'`{s}`' for s in f['spans'])}")
+    lines += [
+        f"- {t['risk']}: {f.get('risk', '-')}{change}",
+        f"- {t['roles']}: {', '.join(f.get('roles', [])) or '-'}",
+        f"- {t['entry_url']}: {f.get('entry_url') or '-'}",
+        f"- {t['requirements']}: {', '.join(f.get('requirement_refs', [])) or '-'}",
+        "",
+        f"**{t['rules']}**",
+        "",
+        *_bullets(f.get("business_rules", []), t["none"]),
+        "",
+    ]
+    return lines
+
+
 def app_map_md(state: dict[str, Any], engagement: Engagement, t: dict[str, str]) -> str:
     lines = [f"# {t['app_map']}: {engagement.name}", "", f"{t['application']}: {engagement.base_url}", ""]
-    for f in features_of(state):
-        lines += [
-            f"## {f['name']} (`{f['id']}`)",
-            "",
-            f["description"],
-            "",
-            f"- {t['risk']}: {f.get('risk', '-')}",
-            f"- {t['roles']}: {', '.join(f.get('roles', [])) or '-'}",
-            f"- {t['entry_url']}: {f.get('entry_url') or '-'}",
-            f"- {t['requirements']}: {', '.join(f.get('requirement_refs', [])) or '-'}",
-            "",
-            f"**{t['rules']}**",
-            "",
-            *_bullets(f.get("business_rules", []), t["none"]),
-            "",
-        ]
+    for f in features_of(state, "feature"):
+        lines += _feature_block(f, t)
+    journeys = features_of(state, "journey")
+    if journeys:
+        lines += [f"# {t['journeys']}", ""]
+        for f in journeys:
+            lines += _feature_block(f, t)
+    requirements = requirements_of(state)
+    if requirements:
+        lines += [f"## {t['requirements']}", "", f"| ID | {t['requirement']} | |", "|---|---|---|"]
+        lines += [f"| {r['id']} | {_cell(r['title'])} | {_cell(r['text'])} |" for r in requirements]
+        lines.append("")
     notes = state.get("notes", [])
     if notes:
         lines += [f"## {t['notes']}", ""]
@@ -206,9 +288,53 @@ def app_map_md(state: dict[str, Any], engagement: Engagement, t: dict[str, str])
     return "\n".join(lines)
 
 
+def trace_md(state: dict[str, Any], t: dict[str, str]) -> list[str]:
+    rows = traceability(state)
+    if not rows:
+        return []
+    lines = [
+        f"## {t['trace']}",
+        "",
+        t["trace_hint"],
+        "",
+        f"| {t['requirement']} | {t['cases']} | {t['tests']} | {t['defects']} | {t['status']} |",
+        "|---|---|---|---|---|",
+    ]
+    for row in rows:
+        r = row["requirement"]
+        status = t[f"st_{row['status']}"] + (f": {row['reason']}" if row["reason"] else "")
+        lines.append(
+            f"| **{r['id']}** {_cell(r['title'])} | {', '.join(row['cases']) or '-'} | {len(row['tests'])} | "
+            f"{', '.join(row['defects']) or '-'} | {_cell(status)} |"
+        )
+    lines.append("")
+    uncovered = [
+        f"**{row['requirement']['id']}** {row['requirement']['title']}" for row in rows if row["status"] == "uncovered"
+    ]
+    if uncovered:
+        lines += [f"### {t['uncovered']}", "", *_bullets(uncovered, t["none"]), ""]
+    return lines
+
+
+def questions_md(state: dict[str, Any], t: dict[str, str]) -> list[str]:
+    questions = state.get("questions", [])
+    if not questions:
+        return []
+    lines = [f"## {t['questions']}", "", t["questions_hint"], ""]
+    for i, q in enumerate(questions, 1):
+        about = ", ".join(x for x in (q.get("requirement_id"), q.get("feature_id")) if x)
+        lines += [f"{i}. **{q['question']}**" + (f" ({about})" if about else "")]
+        if q.get("context"):
+            lines.append(f"   - {q['context']}")
+        lines.append(f"   - {t['assumption']}: {q['assumption']}")
+        if q.get("impact"):
+            lines.append(f"   - {t['impact']}: {q['impact']}")
+    return [*lines, ""]
+
+
 def test_scope_md(state: dict[str, Any], engagement: Engagement, t: dict[str, str]) -> str:
     scope = state.get("scope_doc")
-    cases = state.get("test_cases", [])
+    cases = active_cases(state)
     automated = automated_by(state)
     lines = [f"# {t['scope']}: {engagement.name}", "", f"{t['generated']}: {datetime.now(UTC):%Y-%m-%d %H:%M} UTC", ""]
     if scope:
@@ -230,7 +356,22 @@ def test_scope_md(state: dict[str, Any], engagement: Engagement, t: dict[str, st
         counts = [sum(c["priority"] == p for c in mine) for p in ("P1", "P2", "P3")]
         auto = sum(c["id"] in automated for c in mine)
         lines.append(f"| {_cell(name)} | {counts[0]} | {counts[1]} | {counts[2]} | {auto}/{len(mine)} |")
-    lines += ["", f"## {t['cases']}", ""]
+    lines.append("")
+    lines += trace_md(state, t)
+    exclusions = [f"**{e['requirement_id']}**: {e['reason']}" for e in state.get("requirement_exclusions", [])]
+    if exclusions:
+        lines += _section(t["excluded"], exclusions, t["none"])
+    lines += questions_md(state, t)
+    review = cases_to_review(state)
+    if review:
+        lines += [f"## {t['review']}", "", t["review_hint"], ""]
+        lines += [f"- **{c['id']}** {c['title']}: {_oracle(c, t)}" for c in review]
+        lines.append("")
+    retired = [f"**{r['case_id']}**: {r['reason']}" for r in state.get("retired_cases", [])]
+    if retired:
+        lines += _section(t["retired"], retired, t["none"])
+
+    lines += [f"## {t['cases']}", ""]
     for case in sorted(cases, key=lambda c: (c["feature_id"], c["priority"], c["id"])):
         files = automated.get(case["id"])
         if files:
@@ -244,6 +385,7 @@ def test_scope_md(state: dict[str, Any], engagement: Engagement, t: dict[str, st
             f"- {t['priority']}: {case['priority']} · {t['kind']}: {case['kind']} · "
             f"{t['role']}: {case.get('role') or '-'}",
             f"- {t['requirements']}: {', '.join(case.get('requirement_refs', [])) or '-'}",
+            f"- {t['oracle']}: {_oracle(case, t)}",
             f"- {t['automation']}: {automation}",
             "",
             f"**{t['preconditions']}**",
@@ -277,7 +419,8 @@ def defects_md(defects: list[dict[str, Any]], engagement: Engagement, t: dict[st
             "",
             f"- {t['verdict']}: **{v['status']}** · {t['severity']}: {v['severity']} · "
             f"{t['feature']}: {d['feature_id']}{case}",
-            f"- {t['requirements']}: {', '.join(d.get('requirement_refs', [])) or '-'}",
+            f"- {t['requirements']}: {', '.join(d.get('requirement_refs', [])) or '-'} · "
+            f"{t['oracle']}: {_oracle(d, t)}",
             "",
             v["summary"],
             "",
@@ -295,8 +438,25 @@ def defects_md(defects: list[dict[str, Any]], engagement: Engagement, t: dict[st
     return "\n".join(lines)
 
 
+def _lint_lines(lint: dict[str, Any], t: dict[str, str]) -> list[str]:
+    lines = [f"## {t['lint']}", ""]
+    if not lint:
+        return [*lines, f"- _{t['none']}_", ""]
+    if lint.get("error"):
+        return [*lines, f"- error: {lint['error']}", ""]
+    findings = lint.get("findings", [])
+    if not any(f["severity"] == "error" for f in findings):
+        lines.append(f"- {t['lint_ok']} ({len(findings)} warning(s))")
+    for f in findings:
+        where = (
+            f"{f['file']}" + (f"::{f['test']}" if f.get("test") else "") + (f":{f['line']}" if f.get("line") else "")
+        )
+        lines.append(f"- **{f['severity']}** `{f['rule']}` {where}: {f['message']}")
+    return [*lines, ""]
+
+
 def report_md(state: dict[str, Any], defects: list[dict[str, Any]], engagement: Engagement, t: dict[str, str]) -> str:
-    cases = state.get("test_cases", [])
+    cases = active_cases(state)
     automated = automated_by(state)
     stability = state.get("stability") or {}
     tests = stability.get("tests", [])
@@ -304,6 +464,33 @@ def report_md(state: dict[str, Any], defects: list[dict[str, Any]], engagement: 
     sessions = state.get("sessions", [])
     cost = sum(s.get("cost_usd", 0) for s in sessions)
     by_status = {s: [d for d in defects if d["verdict"]["status"] == s] for s in STATUS_ORDER}
+    trace = traceability(state)
+    lint = state.get("lint") or {}
+    rows = [
+        f"| {t['features']} | {len(features_of(state, 'feature'))} · {t['journeys']}: "
+        f"{len(features_of(state, 'journey'))} |",
+        f"| {t['cases']} | {len(cases)} ({sum(c['id'] in automated for c in cases)} {t['automated']}) |",
+        f"| {t['tests']} | {len(tests)}: {counts['passing']} {t['passing']}, {counts['flaky']} {t['flaky']}, "
+        f"{counts['failing']} {t['failing']} |",
+        f"| {t['confirmed']} | {len(by_status['confirmed'])} |",
+    ]
+    if trace:
+        covered = sum(r["status"] not in ("uncovered",) for r in trace)
+        met = sum(r["status"] == "passing" for r in trace)
+        rows.append(f"| {t['requirements']} | {covered}/{len(trace)} {t['covered']}, {met} {t['met']} |")
+    if state.get("questions"):
+        rows.append(f"| {t['questions']} | {len(state['questions'])} |")
+    review = cases_to_review(state)
+    if review:
+        rows.append(f"| {t['review']} | {len(review)} |")
+    if lint and not lint.get("error"):
+        rows.append(f"| {t['lint']} | {lint.get('errors', 0)} error(s), {lint.get('warnings', 0)} warning(s) |")
+    baseline = state.get("baseline")
+    if baseline:
+        rows.append(
+            f"| {t['baseline']} | `{baseline['run_id']}`: {len(baseline.get('failing', []))} {t['baseline_failing']} |"
+        )
+    rows.append(f"| {t['cost']} | ${cost:.2f} ({len(sessions)} sessions) |")
     lines = [
         f"# {t['report']}: {engagement.name}",
         "",
@@ -314,12 +501,7 @@ def report_md(state: dict[str, Any], defects: list[dict[str, Any]], engagement: 
         "",
         "| | |",
         "|---|---|",
-        f"| {t['features']} | {len(features_of(state))} |",
-        f"| {t['cases']} | {len(cases)} ({sum(c['id'] in automated for c in cases)} {t['automated']}) |",
-        f"| {t['tests']} | {len(tests)}: {counts['passing']} {t['passing']}, {counts['flaky']} {t['flaky']}, "
-        f"{counts['failing']} {t['failing']} |",
-        f"| {t['confirmed']} | {len(by_status['confirmed'])} |",
-        f"| {t['cost']} | ${cost:.2f} ({len(sessions)} sessions) |",
+        *rows,
         "",
         f"{t['documents']}: [app-map.md](app-map.md), [test-scope.md](test-scope.md), [defects.md](defects.md), "
         f"`test-cases.csv`, `suite/`. {t['suite']}",
@@ -333,6 +515,21 @@ def report_md(state: dict[str, Any], defects: list[dict[str, Any]], engagement: 
     if rejected:
         items = [f"{d['id']} ({d['verdict']['status']}): {d['title']}: {d['verdict']['summary']}" for d in rejected]
         lines += _section(t["rejected"], items, t["none"])
+    not_met = [f"**{r['requirement']['id']}** {r['requirement']['title']}: {t['st_' + r['status']]}"
+               for r in trace if r["status"] in ("failing", "uncovered")]  # fmt: skip
+    if not_met:
+        lines += _section(t["trace"], not_met, t["none"])
+    maintenance = state.get("maintenance", [])
+    if maintenance:
+        lines += [f"## {t['maintenance']}", "", f"| {t['file']} | {t['test']} | {t['classification']} | |"]
+        lines.append("|---|---|---|---|")
+        lines += [
+            f"| `{m['file']}` | {m.get('test') or '-'} | {m['classification']}"
+            + (f" ({m['defect_id']})" if m.get("defect_id") else "")
+            + f" | {_cell(m['summary'])} |"
+            for m in maintenance
+        ]
+        lines.append("")
     lines += [f"## {t['stability']}", ""]
     if stability.get("error"):
         lines.append(f"- error: {stability['error']}")
@@ -346,6 +543,8 @@ def report_md(state: dict[str, Any], defects: list[dict[str, Any]], engagement: 
     else:
         lines.append(f"- _{t['none']}_")
     lines.append("")
+    if scripts_of(state):
+        lines += _lint_lines(lint, t)
     gaps = [
         f"[{c['outcome']}] {c['area']} ({c['phase']}): {c['details']}"
         for c in state.get("coverage", [])
@@ -377,6 +576,8 @@ def cases_csv(cases: list[dict[str, Any]], automated: dict[str, list[str]]) -> s
             "steps",
             "expected",
             "requirements",
+            "oracle",
+            "oracle_note",
             "automated_by",
         ]
     )
@@ -393,6 +594,8 @@ def cases_csv(cases: list[dict[str, Any]], automated: dict[str, list[str]]) -> s
                 "\n".join(f"{i}. {s}" for i, s in enumerate(c["steps"], 1)),
                 c["expected"],
                 ", ".join(c.get("requirement_refs", [])),
+                c.get("oracle", ""),
+                c.get("oracle_note", ""),
                 ", ".join(automated.get(c["id"], [])),
             ]
         )
@@ -403,7 +606,7 @@ def write_report(out_dir: Path, state: dict[str, Any], engagement: Engagement) -
     out_dir.mkdir(parents=True, exist_ok=True)
     t = TEXT[engagement.language]
     defects = merge_defects(state)
-    cases = state.get("test_cases", [])
+    cases = active_cases(state)
 
     def write(name: str, text: str) -> None:
         (out_dir / name).write_bytes(text.encode("utf-8"))
@@ -414,13 +617,30 @@ def write_report(out_dir: Path, state: dict[str, Any], engagement: Engagement) -
     write("report.md", report_md(state, defects, engagement, t))
     write("test-cases.json", json.dumps(cases, indent=2, ensure_ascii=False))
     write("test-cases.csv", cases_csv(cases, automated_by(state)))
+    lists = (
+        "features",
+        "requirements",
+        "requirement_exclusions",
+        "questions",
+        "coverage",
+        "test_data",
+        "test_cases",
+        "retired_cases",
+        "maintenance",
+        "scripts",
+        "notes",
+        "sessions",
+    )
     results = {
         "run_id": state.get("run_id"),
         "application": engagement.name,
         "generated": datetime.now(UTC).isoformat(),
-        **{key: state.get(key, []) for key in ("features", "coverage", "test_data", "scripts", "notes", "sessions")},
+        **{key: state.get(key, []) for key in lists},
         "scope": state.get("scope_doc"),
         "defects": defects,
+        "traceability": traceability(state),
         "stability": state.get("stability"),
+        "lint": state.get("lint"),
+        "baseline": state.get("baseline"),
     }
     write("results.json", json.dumps(results, indent=2, ensure_ascii=False))
