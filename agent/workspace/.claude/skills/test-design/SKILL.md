@@ -17,6 +17,25 @@ description: Test design techniques and prioritisation for writing the test scop
 | "Only once", "unique" | Repetition | do it twice, check the second has no effect |
 | End-to-end value | Happy path | the main business flow, asserted on the outcome (total, status, history) |
 
+| Values cross features (amount, status, owner) | End-to-end journey | the value at every hand-over: cart -> order -> e-mail -> admin list |
+
+## Oracle: where does the expected result come from?
+
+| oracle | When | Consequence |
+|---|---|---|
+| `requirement` | the expected result is stated by the cited requirement ids | the test is evidence |
+| `observed` | no requirement; you saw the application do it | listed for human review: the test may lock in a bug |
+| `inferred` | no requirement; you expect it (common sense, domain rules) | listed for human review; write `oracle_note` |
+
+Never turn observed behaviour into `requirement`. When a requirement is ambiguous, pick an
+assumption, `ask_question`, and cite the question's assumption in `oracle_note`.
+
+## Traceability
+
+Every requirement id gets at least one case (`requirement_refs` with the exact recorded id) or an
+`exclude_requirement` with the reason (no payment sandbox, needs printing...). A planning pass that
+leaves requirements uncovered is followed by a gap-filling pass.
+
 ## Priority
 
 - **P1**: money, data integrity, security/permissions, the main revenue flow, legal duties.

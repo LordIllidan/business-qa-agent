@@ -19,9 +19,14 @@ build:
 up:
     docker compose up -d --force-recreate sandbox
 
-# start the demo shop (http://localhost:8080), then the sandbox (so its firewall resolves it)
+# start the demo shop (http://localhost:8080) and its mailbox (http://localhost:8025), then the sandbox (so its firewall resolves them)
 demo:
-    docker compose --profile demo up -d --wait demo-shop
+    docker compose --profile demo up -d --wait mailpit demo-shop
+    docker compose up -d --force-recreate --wait sandbox
+
+# restart the demo shop with another set of deliberate defects (demo/defects.yaml), e.g. just demo-variant D4,D5,D6
+demo-variant DEFECTS:
+    DEMO_DEFECTS={{DEFECTS}} docker compose --profile demo up -d --force-recreate --wait mailpit demo-shop
     docker compose up -d --force-recreate --wait sandbox
 
 # check sandbox, firewall and credentials from the agent container
@@ -44,6 +49,10 @@ report RUN_ID:
 regress RUN_ID *ARGS:
     docker compose run --rm agent regress {{RUN_ID}} {{ARGS}}
 
+# score a demo run against the planted defects (demo/defects.yaml), e.g. just eval <run-id> --active D4,D5,D6
+eval RUN_ID *ARGS:
+    docker compose run --rm -v ./demo/defects.yaml:/truth/defects.yaml:ro agent eval {{RUN_ID}} --truth /truth/defects.yaml {{ARGS}}
+
 # stop everything
 down:
     docker compose --profile demo --profile cli down
@@ -55,4 +64,4 @@ test:
 
 # browser, guard and suite runner against the demo shop, inside the sandbox image (needs `just demo`)
 test-integration:
-    docker compose run --rm --no-deps -v ./sandbox/toolserver/tests:/tests:ro -e PYTHONDONTWRITEBYTECODE=1 -e QA_CUSTOMER_PASSWORD=Klient123! -e QA_ADMIN_PASSWORD=Admin123! sandbox python -m pytest /tests/test_integration.py -p no:cacheprovider -W ignore::pytest.PytestUnknownMarkWarning -o addopts= -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function -q
+    docker compose run --rm --no-deps -v ./sandbox/toolserver/tests:/tests:ro -e PYTHONDONTWRITEBYTECODE=1 -e QA_CUSTOMER_PASSWORD=Klient123! -e QA_CUSTOMER2_PASSWORD=Klient456! -e QA_ADMIN_PASSWORD=Admin123! -e QA_RESET_TOKEN=demo-reset-token sandbox python -m pytest /tests/test_integration.py -p no:cacheprovider -W ignore::pytest.PytestUnknownMarkWarning -o addopts= -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function -q

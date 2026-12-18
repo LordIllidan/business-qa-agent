@@ -9,22 +9,29 @@ holds the test account passwords). See README.md (Polish) for architecture and u
 ## Layout
 
 - `agent/src/qa_agent/`: `graph.py` (pipeline), `prompts.py`, `records.py` (in-process MCP tools
-  per phase, validation), `session.py` (Claude Agent SDK options), `report.py` (deterministic
-  documents), `cli.py`.
+  per phase, validation), `trace.py` (latest records, active cases, requirement traceability),
+  `session.py` (Claude Agent SDK options), `report.py` (deterministic documents), `eval.py`
+  (score a run against known defects), `cli.py`.
 - `agent/workspace/.claude/skills/`: skills the agent loads (discovery, test design, suite
   conventions, defect reporting).
-- `sandbox/toolserver/src/toolserver/`: `server.py` (MCP tools + REST for run activation and
-  stability), `browser.py` (Playwright pool, aria refs, action log), `suite.py` (run directory,
-  pytest runner, junit parsing), `guard.py`, `scope.py`.
-- `sandbox/suite-template/`: skeleton of the generated suite (conftest fixtures `account`, `unique`).
-- `demo/`: practice shop with deliberate defects. Do not fix them: the README and the integration
-  tests rely on them.
+- `sandbox/toolserver/src/toolserver/`: `server.py` (MCP tools + REST: run activation with baseline
+  seeding, stability, reset hook, lint), `browser.py` (Playwright pool, aria refs, action log),
+  `suite.py` (run directory, pytest runner, junit parsing), `lint.py` (static check of generated
+  tests), `mailbox.py` (Mailpit client), `guard.py`, `scope.py` (target file, account pool).
+- `sandbox/suite-template/`: skeleton of the generated suite (conftest fixtures `account`, `unique`,
+  `cleanup`, `mailbox`).
+- `demo/`: practice shop with deliberate defects toggled by `DEMO_DEFECTS` (D1-D3 on by default) and
+  their ground truth `demo/defects.yaml` for `qa-agent eval`. Do not fix the defects: the README,
+  the integration tests and the evaluation rely on them. Keep `defects.yaml` outside `demo/docs`
+  (the agent must never see it).
 
 ## Commands
 
 - `just test`: unit tests + ruff for `sandbox/toolserver` and `agent` (no Docker, no LLM).
 - `just build`, `just demo`, `just check`, `just test-integration`: images, demo lab, connectivity
   check, real Chromium tests inside the sandbox image.
+- `just demo-variant D4,D5`, `just eval <run-id> [--active ...]`: another defect set; recall/precision
+  of a finished run. Compare prompt or skill changes on the same variant.
 - On Windows run pytest as `uv run python -m pytest` (Smart App Control blocks a fresh `pytest.exe`).
 
 ## Rules
@@ -38,6 +45,10 @@ holds the test account passwords). See README.md (Polish) for architecture and u
 - Every LLM call goes through a Claude Agent SDK session; LangGraph nodes must not call model APIs.
   `stabilize` and `report` stay deterministic.
 - Graph state holds plain dicts (`model_dump()`) so the SQLite checkpointer can serialize them.
+  List fields are append-only (reducers); "current" views (latest feature per id, active cases,
+  latest script per file) live in `trace.py`.
+- Every test case and defect states its oracle (`requirement` with refs, `observed`, `inferred`);
+  test cases may only cite recorded requirement ids. Keep these checks in `records.py`.
 - Prompts, code and agent docs in English; README and business documents (per `language` in
   target.yaml) in Polish by default. Keep files LF.
 - Branch -> PR -> green CI -> human merge. Never push to `main`.

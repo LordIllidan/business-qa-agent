@@ -96,3 +96,50 @@ def test_suite_path(tmp_path: Path, path: str) -> None:
 def test_suite_path_rejects(tmp_path: Path, path: str) -> None:
     with pytest.raises(ValueError):
         suite_path(tmp_path, path)
+
+
+def load(tmp_path: Path, text: str) -> Scope:
+    f = tmp_path / "t.yaml"
+    f.write_text(text, encoding="utf-8")
+    return Scope.load(f)
+
+
+POOL = """
+name: demo
+targets: [{url: 'http://demo-shop:8080'}]
+accounts:
+  - {role: customer, username: anna@example.test, password_env: PW1}
+  - {role: customer, username: jan@example.test, password_env: PW2}
+  - {role: customer, id: vip, username: ola@example.test, password_env: PW3}
+reset: {url: /__reset, token_env: RESET}
+mailbox: {url: 'http://mailpit:8025/'}
+"""
+
+
+def test_account_pool_ids_and_secrets(tmp_path: Path) -> None:
+    scope = load(tmp_path, POOL)
+    assert [a.id for a in scope.accounts] == ["customer", "customer-2", "vip"]
+    env = {"PW1": "pass-one", "PW2": "pass-two", "PW3": "pass-three", "RESET": "reset-token"}
+    assert expand_secrets("${secret:customer}", scope, env) == "pass-one"
+    assert expand_secrets("${secret:customer-2}/${secret:vip}", scope, env) == "pass-two/pass-three"
+    assert redact("pass-one pass-two pass-three reset-token", scope, env) == "*** *** *** ***"
+
+
+def test_duplicate_or_invalid_account_ids_are_rejected(tmp_path: Path) -> None:
+    dup = "name: d\ntargets: [{url: 'http://x'}]\naccounts: [{role: a, username: u}, {role: b, id: a, username: v}]\n"
+    with pytest.raises(ValueError, match="duplicate"):
+        load(tmp_path, dup)
+    with pytest.raises(ValueError, match="invalid account id"):
+        load(tmp_path, "name: d\ntargets: [{url: 'http://x'}]\naccounts: [{role: a, id: 'a b', username: u}]\n")
+
+
+def test_reset_hook_and_mailbox_config(tmp_path: Path) -> None:
+    scope = load(tmp_path, POOL)
+    assert scope.reset is not None
+    assert (scope.reset.url, scope.reset.method) == ("http://demo-shop:8080/__reset", "POST")
+    assert scope.reset.token({"RESET": "t0ken"}) == "t0ken"
+    assert scope.mailbox_url == "http://mailpit:8025"
+    assert "mailpit" in scope.hostnames
+    assert check_url("http://mailpit:8025/api/v1/messages", scope, []) is None
+    bare = load(tmp_path, "name: d\ntargets: [{url: 'http://x'}]\n")
+    assert bare.reset is None and bare.mailbox_url is None

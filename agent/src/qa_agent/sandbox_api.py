@@ -8,9 +8,13 @@ import httpx
 
 
 class SandboxApi(Protocol):
-    async def activate(self, run_id: str) -> dict[str, Any]: ...
+    async def activate(self, run_id: str, baseline: str | None = None) -> dict[str, Any]: ...
 
     async def stability(self, repeat: int) -> dict[str, Any]: ...
+
+    async def reset(self) -> dict[str, Any]: ...
+
+    async def lint(self) -> dict[str, Any]: ...
 
 
 class HttpSandboxApi:
@@ -25,8 +29,17 @@ class HttpSandboxApi:
             response.raise_for_status()
             return response.json()
 
-    async def activate(self, run_id: str) -> dict[str, Any]:
-        return await self._post("/api/run", {"run_id": run_id})
+    async def activate(self, run_id: str, baseline: str | None = None) -> dict[str, Any]:
+        """Activate /out/<run_id>; with a baseline, its suite seeds the new run."""
+        return await self._post("/api/run", {"run_id": run_id, "baseline": baseline})
 
     async def stability(self, repeat: int) -> dict[str, Any]:
         return await self._post("/api/suite", {"repeat": repeat})
+
+    async def reset(self) -> dict[str, Any]:
+        """Call the target's reset hook: {"status": N} | {"skipped": true} | {"error": "..."}."""
+        return await self._post("/api/reset", {})
+
+    async def lint(self) -> dict[str, Any]:
+        """Static check of the suite: {"tests": [...], "findings": [...], "errors": N, "warnings": N}."""
+        return await self._post("/api/lint", {})

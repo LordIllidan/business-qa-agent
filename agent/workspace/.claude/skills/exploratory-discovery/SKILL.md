@@ -19,6 +19,11 @@ user achieves ("place an order"), not a page ("/checkout").
 - **Input tour**: each form field - required? format? range? what message on error? are values
   kept after a failed submit?
 - **Interruption tour**: back button, refresh after submit, direct URL to a step, a second tab.
+- **Outside-the-screen tour**: what the flow sends or produces: e-mails (`mail_list`, `mail_read`),
+  documents (`browser_download`: CSV/PDF text), API state (`browser_fetch` with the session's
+  cookies). Compare their values with the screen.
+- **Journey tour**: follow one business object across features and roles (customer orders ->
+  admin sees and cancels -> customer sees the new status).
 
 ## Snapshot discipline
 
@@ -30,9 +35,13 @@ user achieves ("place an order"), not a page ("/checkout").
 
 ## Recording
 
+- Requirements first (discover, documents mounted): `record_requirement` per acceptance criterion
+  (`US-3.1`, `US-3.2`); later records cite these exact ids.
 - `record_feature`: id (kebab-case), what it does for whom, entry URL, roles, business rules
   phrased so they can be tested ("Free courier delivery from 200.00 PLN, inclusive"), risk.
-- Cite requirement ids (US-3, REQ-12) when documents are mounted; note rules found only in the UI
-  ("observed") and rules in documents you could not see in the UI.
+- Prefix each business rule with its source: `[US-3.2]`, `[observed]` or `[inferred]`; note rules
+  in documents you could not see in the UI.
+- `ask_question` when the documents are silent or ambiguous on something that matters (rounding,
+  limits, who may do what): question, what you saw, the assumption tests will use, the impact.
 - `add_note`: facts later sessions need (login steps, seed data, quirks, slow screens).
 - `record_coverage` for every area, including what you could not reach and why.

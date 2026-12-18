@@ -13,12 +13,19 @@ from pydantic import BaseModel, Field
 
 Priority = Literal["P1", "P2", "P3"]
 Severity = Literal["blocker", "critical", "major", "minor", "trivial"]
-CaseKind = Literal["happy-path", "negative", "boundary", "permission", "state", "integration"]
+CaseKind = Literal["happy-path", "negative", "boundary", "permission", "state", "integration", "journey"]
+# Where the expected result comes from: a requirement (cite it), behaviour observed in the
+# application without a requirement, or the agent's own inference. Only "requirement" is a
+# real oracle; the others are listed for human review because a test may be confirming a bug.
+Oracle = Literal["requirement", "observed", "inferred"]
+Change = Literal["new", "changed", "unchanged", "removed"]
+MaintenanceKind = Literal["ui_change", "regression", "requirement_change", "test_bug", "environment"]
 CoverageOutcome = Literal["tested", "partial", "not_tested", "blocked"]
 ScriptStatus = Literal["passing", "failing_defect", "blocked"]
 # "unverified" is set by the pipeline when a verifier ends without a verdict; the tool rejects it.
 VerdictStatus = Literal["confirmed", "not_reproducible", "works_as_designed", "unverified"]
 FEATURE_ID = r"^[a-z0-9][a-z0-9-]{1,40}$"
+REQUIREMENT_ID = r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,40}$"
 
 
 class Note(BaseModel):
@@ -37,6 +44,47 @@ class Feature(BaseModel):
     business_rules: list[str] = Field(default_factory=list)
     risk: Literal["high", "medium", "low"] = "medium"
     requirement_refs: list[str] = Field(default_factory=list)
+    kind: Literal["feature", "journey"] = "feature"
+    spans: list[str] = Field(default_factory=list, description="journeys: the feature ids it crosses, in order")
+    change: Change = Field("new", description="incremental runs: new / changed / removed since the baseline")
+
+
+class Requirement(BaseModel):
+    id: str = Field(
+        pattern=REQUIREMENT_ID, description="the document's id (US-3) or acceptance criterion (US-3.2); R-<n> if none"
+    )
+    title: str
+    text: str = Field(description="the testable statement, close to the document's wording")
+    source: str = Field("", description="document path and section")
+
+
+class RequirementExclusion(BaseModel):
+    requirement_id: str
+    reason: str
+
+
+class Question(BaseModel):
+    phase: str
+    feature_id: str = ""
+    requirement_id: str = ""
+    question: str
+    context: str = Field("", description="what you saw / what the documents say")
+    assumption: str = Field(description="what the tests assume until someone answers")
+    impact: str = Field("", description="what changes if the assumption is wrong")
+
+
+class Maintenance(BaseModel):
+    phase: str
+    file: str
+    test: str = ""
+    classification: MaintenanceKind
+    summary: str
+    defect_id: str = ""
+
+
+class CaseRetirement(BaseModel):
+    case_id: str
+    reason: str
 
 
 class Coverage(BaseModel):
@@ -79,6 +127,8 @@ class TestCase(BaseModel):
     steps: list[str]
     expected: str
     requirement_refs: list[str] = Field(default_factory=list)
+    oracle: Oracle = Field(description="requirement (cite requirement_refs), observed or inferred")
+    oracle_note: str = Field("", description="for observed/inferred: why this expectation")
     rationale: str = ""
     automate: bool = True
 
@@ -104,6 +154,7 @@ class Defect(BaseModel):
     expected: str
     actual: str
     requirement_refs: list[str] = Field(default_factory=list)
+    oracle: Oracle = Field(description="requirement (cite requirement_refs), observed or inferred")
     action_ids: list[str] = Field(default_factory=list)
     screenshots: list[str] = Field(default_factory=list)
     test: str = ""
@@ -131,31 +182,59 @@ class SessionLog(BaseModel):
 
 class RunState(TypedDict, total=False):
     run_id: str
+    baseline: dict
     notes: Annotated[list[dict], operator.add]
+    requirements: Annotated[list[dict], operator.add]
+    requirement_exclusions: Annotated[list[dict], operator.add]
+    questions: Annotated[list[dict], operator.add]
     features: Annotated[list[dict], operator.add]
     coverage: Annotated[list[dict], operator.add]
     test_data: Annotated[list[dict], operator.add]
     scope_doc: dict
     test_cases: Annotated[list[dict], operator.add]
+    retired_cases: Annotated[list[dict], operator.add]
+    maintenance: Annotated[list[dict], operator.add]
     scripts: Annotated[list[dict], operator.add]
     defects: Annotated[list[dict], operator.add]
     verdicts: Annotated[list[dict], operator.add]
     sessions: Annotated[list[dict], operator.add]
     stability: dict
+    lint: dict
     report_dir: str
 
 
 class ExploreInput(TypedDict):
     feature: dict
     context: str
+    lane: int
 
 
 class AuthorInput(TypedDict):
     feature: dict
     cases: list[dict]
     context: str
+    lane: int
+
+
+class FixInput(TypedDict):
+    feature: dict
+    file: str
+    findings: list[dict]
+    cases: list[dict]
+    lane: int
+
+
+class MaintainInput(TypedDict):
+    file: str
+    feature: dict
+    failures: list[dict]
+    cases: list[dict]
+    docs_diff: str
+    context: str
+    lane: int
 
 
 class VerifyInput(TypedDict):
     defect: dict
     context: str
+    lane: int

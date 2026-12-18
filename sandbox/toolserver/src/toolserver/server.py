@@ -5,16 +5,22 @@ that touches the application under test goes through here: the browser, the regr
 suite and its execution. Passwords live only in this container (.env.credentials); the model
 refers to them as ${secret:<role>} and never sees them.
 
-Besides /mcp, two REST endpoints serve the deterministic parts of the LangGraph pipeline:
-    POST /api/run    {"run_id": "..."}   activate a run directory (/out/<run_id>)
+Besides /mcp, REST endpoints serve the deterministic parts of the LangGraph pipeline:
+    POST /api/run    {"run_id": "...", "baseline": null}  activate a run directory (/out/<run_id>);
+                                                          a baseline run seeds an empty suite
     POST /api/suite  {"repeat": 2}       run the whole suite N times (stability)
+    POST /api/lint   {}                  static checks of the suite (tests, case ids, findings)
+    POST /api/reset  {}                  call the target's reset hook (known application state)
 """
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +30,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from playwright.async_api import Error as PlaywrightError
 
 from .browser import ActionLog, BrowserPool, describe, visible_text
-from .guard import check_action, check_url, expand_secrets, redact, suite_path
+from .guard import check_action, check_url, expand_secrets, redact, secrets_of, suite_path
+from .lint import lint_source, lint_suite
+from .mailbox import Mailbox
 from .scope import Scope
 from .suite import Run, SuiteRunner, stamp
 
@@ -34,7 +42,10 @@ OUT = Path(os.environ.get("OUT_DIR", "/out"))
 SUITE_TEMPLATE = Path(os.environ.get("SUITE_TEMPLATE", "/opt/suite-template"))
 POOL = BrowserPool(SCOPE, RESOLVED, locale=os.environ.get("QA_LOCALE", "pl-PL"))
 RUNNER = SuiteRunner(SCOPE)
+MAILBOX = Mailbox(SCOPE.mailbox_url) if SCOPE.mailbox_url else None
 MAX_FILE = 60_000
+MAX_BODY = 4_000
+TEXT_SUFFIXES = {".csv", ".txt", ".json", ".xml", ".md", ".html", ".tsv"}
 
 
 class _State:
@@ -50,10 +61,37 @@ def current_run() -> Run:
     return STATE.run
 
 
-async def activate(run_id: str) -> Run:
+async def activate(run_id: str, baseline: str | None = None) -> Run:
     await POOL.reset_all()
-    STATE.run = Run.open(OUT, run_id, SUITE_TEMPLATE)
+    STATE.run = Run.open(OUT, run_id, SUITE_TEMPLATE, baseline=baseline)
     return STATE.run
+
+
+def _reset_request() -> dict[str, Any]:
+    hook = SCOPE.reset
+    if hook is None:
+        return {"skipped": True}
+    reason = check_url(hook.url, SCOPE, RESOLVED)
+    if reason:
+        return {"error": reason}
+    if not hook.url.startswith(("http://", "https://")):
+        return {"error": f"reset url must be http(s): {hook.url!r}"}
+    request = urllib.request.Request(hook.url, method=hook.method, data=b"" if hook.method != "GET" else None)  # noqa: S310
+    token = hook.token()
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - scheme checked above
+            return {"status": response.status}
+    except urllib.error.HTTPError as exc:
+        return {"status": exc.code}
+    except (urllib.error.URLError, OSError) as exc:
+        return {"error": redact(f"{type(exc).__name__}: {exc}", SCOPE)}
+
+
+async def reset_application() -> dict[str, Any]:
+    """Call the target's reset hook (target.yaml `reset`), if configured."""
+    return await asyncio.to_thread(_reset_request)
 
 
 INSTRUCTIONS = """\
@@ -65,8 +103,10 @@ and the regression suite (pytest + pytest-playwright) generated for it.
 - Every action is logged with an action id and the resilient Playwright locator for the element;
   reuse those locators in tests and cite action ids as evidence.
 - Passwords: type ${secret:<role>} (e.g. ${secret:customer}); the sandbox substitutes the real value.
-- Suite: write_test / read_test / list_tests / run_tests. Tests read credentials with the
-  `account` fixture and use relative URLs (page.goto("/cart")); the base URL is configured.
+- Suite: write_test / read_test / list_tests / run_tests / lint_tests. Tests read credentials with
+  the `account` fixture and use relative URLs (page.goto("/cart")); the base URL is configured.
+- Beyond the screen: browser_download (files), browser_fetch (API calls with the session's
+  cookies), mail_list / mail_read (the test mailbox, when configured).
 """
 
 mcp = MCPServer("sandbox", instructions=INSTRUCTIONS)
@@ -82,7 +122,7 @@ async def _act(session: str, kind: str, ref: str | None, operation, value: str |
     page = browser.page
     locator = page.get_by_ref(ref) if ref else None
     code = await describe(locator) if locator else ""
-    if locator is not None and kind in ("click", "press"):
+    if locator is not None and kind in ("click", "press", "download"):
         reason = check_action(f"{code} {await visible_text(locator)}", SCOPE)
         if reason:
             return reason
@@ -122,9 +162,16 @@ async def scope_info() -> str:
             "exclude_paths": SCOPE.exclude_paths,
             "forbidden_actions": [p.pattern for p in SCOPE.forbidden_actions],
             "accounts": [
-                {"role": a.role, "username": a.username, "password": f"${{secret:{a.role}}}" if a.password() else None}
+                {
+                    "id": a.id,
+                    "role": a.role,
+                    "username": a.username,
+                    "password": f"${{secret:{a.id}}}" if a.password() else None,
+                }
                 for a in SCOPE.accounts
             ],
+            "mailbox": SCOPE.mailbox_url,
+            "reset_hook": bool(SCOPE.reset),
             "run": run.run_id,
         }
     )
@@ -255,6 +302,138 @@ async def browser_actions(session: str = "main", last: int = 40) -> str:
 
 
 @mcp.tool()
+async def browser_download(ref: str, session: str = "main") -> str:
+    """Click an element that downloads a file (export, invoice, CSV); the file is saved in the run.
+    Returns path, filename, size and a text preview (CSV/TXT/JSON as text, PDF text extracted)."""
+    run = current_run()
+    saved: dict[str, Any] = {}
+
+    async def download(page, locator):  # noqa: ANN001, ANN202
+        async with page.expect_download(timeout=30_000) as info:
+            await locator.click(timeout=10_000)
+        file = await info.value
+        name = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in file.suggested_filename)[:80] or "file"
+        path = run.downloads / f"{stamp()}-{name.lstrip('.')}"
+        await file.save_as(path)
+        saved.update(path=path, filename=file.suggested_filename)
+
+    result = await _act(session, "download", ref, download)
+    if "path" not in saved:
+        return result
+    path: Path = saved["path"]
+    return _ok(
+        {
+            "path": path.relative_to(run.root).as_posix(),
+            "filename": saved["filename"],
+            "size": path.stat().st_size,
+            "text_preview": _preview(path),
+            "action": result.split("\n", 1)[0],
+        }
+    )
+
+
+def _preview(path: Path) -> str:
+    suffix = path.suffix.lower()
+    try:
+        if suffix in TEXT_SUFFIXES:
+            return path.read_bytes()[: MAX_BODY * 4].decode("utf-8-sig", errors="replace")[:MAX_BODY]
+        if suffix == ".pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(path)
+            return "\n".join(page.extract_text() or "" for page in reader.pages[:10])[:MAX_BODY]
+    except Exception as exc:  # noqa: BLE001 - a preview never fails the download
+        return f"(no preview: {type(exc).__name__})"
+    return ""
+
+
+@mcp.tool()
+async def browser_fetch(
+    url: str,
+    method: str = "GET",
+    session: str = "main",
+    form: dict[str, str] | None = None,
+    json_body: str | None = None,
+) -> str:
+    """HTTP call with the session's cookies (same login as the browser): check an API behind a
+    screen, or verify state the UI does not show. Redirects are not followed (see `location`)."""
+    browser = await POOL.session(session)
+    if url.startswith("/"):
+        url = SCOPE.base_url + url
+    method = method.upper()
+    reason = check_url(url, SCOPE, RESOLVED)
+    if not reason and method not in ("GET", "HEAD"):
+        reason = check_action(f"{method} {url}", SCOPE)
+    if reason:
+        return reason
+    try:
+        real_form = {k: expand_secrets(v, SCOPE) for k, v in (form or {}).items()} or None
+        real_body = expand_secrets(json_body, SCOPE) if json_body is not None else None
+    except ValueError as exc:
+        return f"ERROR: {exc}"
+    await POOL.throttle()
+    status: int | str = "failed"
+    payload: dict[str, Any] = {"method": method, "url": url}
+    error = ""
+    try:
+        kwargs: dict[str, Any] = {"method": method, "max_redirects": 0, "fail_on_status_code": False, "timeout": 30_000}
+        if real_form is not None:
+            kwargs["form"] = real_form
+        elif real_body is not None:
+            kwargs["data"] = real_body
+            kwargs["headers"] = {"Content-Type": "application/json"}
+        response = await browser.context.request.fetch(url, **kwargs)
+        status = response.status
+        try:
+            body = await response.text()
+        except PlaywrightError:
+            body = "(binary body)"
+        payload.update(
+            status=status,
+            content_type=response.headers.get("content-type", ""),
+            location=response.headers.get("location", ""),
+            body=body[:MAX_BODY] + ("\n... [truncated]" if len(body) > MAX_BODY else ""),
+        )
+    except PlaywrightError as exc:
+        error = str(exc).splitlines()[0][:400]
+        payload["error"] = error
+    action_id = ActionLog(current_run().actions, session).write(
+        {
+            "kind": "fetch",
+            "locator": "",
+            "value": f"{method} {url}" + (f" {json.dumps(form, ensure_ascii=False)}" if form else ""),
+            "url_before": browser.page.url,
+            "url_after": browser.page.url,
+            "status": status,
+            "error": redact(error, SCOPE),
+        }
+    )
+    return _ok({"action": action_id, **payload})
+
+
+@mcp.tool()
+async def mail_list(to: str | None = None, last: int = 10) -> str:
+    """Latest e-mails in the test mailbox (optionally only to one address): id, from, to, subject."""
+    if MAILBOX is None:
+        return "no mailbox configured (target.yaml `mailbox: {url: ...}`); e-mails cannot be checked here"
+    try:
+        return _ok({"messages": await MAILBOX.list(to, last)})
+    except (OSError, ValueError) as exc:
+        return f"ERROR: {type(exc).__name__}: {exc}"
+
+
+@mcp.tool()
+async def mail_read(message_id: str) -> str:
+    """Read one e-mail of the test mailbox: headers, plain text, attachment names."""
+    if MAILBOX is None:
+        return "no mailbox configured (target.yaml `mailbox: {url: ...}`); e-mails cannot be checked here"
+    try:
+        return _ok(await MAILBOX.read(message_id))
+    except (OSError, ValueError) as exc:
+        return f"ERROR: {type(exc).__name__}: {exc}"
+
+
+@mcp.tool()
 async def browser_reset(session: str = "main") -> str:
     """Close the session's browser context: cookies, storage and login state are gone."""
     await POOL.reset(session)
@@ -275,7 +454,13 @@ async def write_test(path: str, content: str) -> str:
     if target.parent != current_run().tests and not (target.parent / "__init__.py").exists():
         (target.parent / "__init__.py").write_text("", encoding="utf-8")
     target.write_text(content, encoding="utf-8")
-    return f"wrote tests/{target.relative_to(current_run().tests).as_posix()} ({len(content)} chars)"
+    rel = target.relative_to(current_run().tests).as_posix()
+    findings = lint_source(f"tests/{rel}", content, secrets_of(SCOPE), SCOPE.base_url)
+    lint = "\n".join(
+        f"- {f['severity']} {f['rule']} line {f['line']}{' (' + f['test'] + ')' if f['test'] else ''}: {f['message']}"
+        for f in findings
+    )
+    return redact(f"wrote tests/{rel} ({len(content)} chars)\nlint: " + (f"\n{lint}" if lint else "ok"), SCOPE)
 
 
 @mcp.tool()
@@ -303,14 +488,25 @@ async def list_tests() -> str:
 
 
 @mcp.tool()
-async def run_tests(paths: list[str] | None = None, keyword: str | None = None) -> str:
+async def run_tests(
+    paths: list[str] | None = None, keyword: str | None = None, accounts: dict[str, str] | None = None
+) -> str:
     """Run suite tests (e.g. ["test_cart.py"] or ["test_cart.py::test_discount_once"]); all when empty.
-    Returns per-test outcome and failure message; traces of failures are kept under results/."""
+    `accounts` maps role -> account id (e.g. {"customer": "customer-2"}) so tests log in with the
+    account assigned to your session. Returns per-test outcome and failure message; traces of
+    failures are kept under results/."""
     try:
-        result = await RUNNER.run(current_run(), paths, keyword)
+        result = await RUNNER.run(current_run(), paths, keyword, accounts=accounts)
     except ValueError as exc:
         return f"ERROR: {exc}"
     return _ok(result)
+
+
+@mcp.tool()
+async def lint_tests() -> str:
+    """Static checks of the whole suite: every test with its case ids, and findings (errors must be
+    fixed: no case marker, no assertion, sleeps, XPath, hard-coded secrets, syntax)."""
+    return _ok(lint_suite(current_run(), SCOPE))
 
 
 class Gateway:
@@ -331,7 +527,7 @@ class Gateway:
         if not hmac.compare_digest(auth, self.expected):
             await _respond(send, 401, {"error": "unauthorized"})
             return
-        if scope["path"] in ("/api/run", "/api/suite"):
+        if scope["path"] in ("/api/run", "/api/suite", "/api/lint", "/api/reset"):
             await self._api(scope, receive, send)
             return
         await self.app(scope, receive, send)
@@ -343,8 +539,15 @@ class Gateway:
         try:
             body = await _read_json(receive)
             if scope["path"] == "/api/run":
-                run = await activate(str(body["run_id"]))
-                await _respond(send, 200, {"run_id": run.run_id, "suite": str(run.suite)})
+                baseline = body.get("baseline")
+                run = await activate(str(body["run_id"]), str(baseline) if baseline else None)
+                await _respond(
+                    send, 200, {"run_id": run.run_id, "suite": str(run.suite), "seeded_from": run.seeded_from}
+                )
+            elif scope["path"] == "/api/lint":
+                await _respond(send, 200, json.loads(redact(json.dumps(lint_suite(current_run(), SCOPE)), SCOPE)))
+            elif scope["path"] == "/api/reset":
+                await _respond(send, 200, await reset_application())
             else:
                 result = await RUNNER.stability(current_run(), int(body.get("repeat", 2)))
                 await _respond(send, 200, json.loads(redact(json.dumps(result), SCOPE)))
