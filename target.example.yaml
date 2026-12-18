@@ -22,14 +22,34 @@ forbidden_actions:
   - "(?i)usuń wszystkie"
   - "(?i)delete all"
 
-# Test accounts. Passwords: variables from .env.credentials (sandbox only).
+# Test accounts. Passwords: variables from .env.credentials (sandbox only); the model types
+# ${secret:<id>}. Several accounts per role form a pool: parallel sessions get different accounts
+# so their carts/drafts do not collide. `id` defaults to the role (first account of a role) and
+# <role>-<n> for the next ones.
 accounts:
   - role: customer
     username: anna@example.test
     password_env: QA_CUSTOMER_PASSWORD
+  - role: customer
+    id: customer-2
+    username: jan@example.test
+    password_env: QA_CUSTOMER2_PASSWORD
   - role: admin
     username: admin@example.test
     password_env: QA_ADMIN_PASSWORD
+
+# Optional: HTTP hook that brings the application to a known state (called by the pipeline before
+# the run and before the stability check). Relative URLs use the first target. The token (if any)
+# is sent as `Authorization: Bearer <token>`; it lives in .env.credentials.
+reset:
+  url: /__reset
+  method: POST
+  token_env: QA_RESET_TOKEN
+
+# Optional: test mailbox (Mailpit API) to check e-mails the application sends. Its host joins the
+# scope automatically.
+mailbox:
+  url: http://mailpit:8025
 
 # Optional: what this run should concentrate on (a release, a module, a change).
 focus: ""

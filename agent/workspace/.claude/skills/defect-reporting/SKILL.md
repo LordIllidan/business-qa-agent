@@ -17,6 +17,8 @@ nobody asked for, problems caused by your own test data or timing.
 - Title: what is wrong, in business terms ("Kod RABAT10 można użyć wielokrotnie").
 - Steps: minimal, numbered, from a clean session; include the data used.
 - Expected (with requirement id) vs actual (exact values/messages).
+- Oracle: `requirement` (cite `requirement_refs`), `observed` or `inferred`. A defect without a
+  requirement is still valid when the expectation is obvious (wrong total, data loss, 5xx), but say so.
 - Evidence: action ids from browser tools (`a-<session>-NNN`), a screenshot of the wrong state,
   the failing test `test_x.py::test_y`.
 
@@ -33,5 +35,6 @@ nobody asked for, problems caused by your own test data or timing.
 ## Verification (independent)
 
 Reproduce from a fresh session. Look for counter-evidence: intended behaviour in the documents,
-stale data, a race in the test, a different role's permissions. Confirm only what you reproduced
+stale data, a race in the test, a different role's permissions, another session using the same
+account at the same time. For an `inferred` oracle, ask whether a product owner would agree. Confirm only what you reproduced
 yourself, with your own action ids or screenshots.

@@ -52,28 +52,35 @@ def check_action(description: str, scope: Scope) -> str | None:
 
 
 def expand_secrets(value: str, scope: Scope, env: dict[str, str] | None = None) -> str:
-    """Replace ${secret:<role>} with that account's password; raise ValueError when unknown."""
+    """Replace ${secret:<account id or role>} with that account's password; ValueError when unknown."""
 
     def replace(match: re.Match[str]) -> str:
-        role = match.group(1)
-        account = scope.account(role)
+        key = match.group(1)
+        account = scope.account(key)
         if account is None:
-            raise ValueError(f"unknown account role {role!r} (known: {[a.role for a in scope.accounts]})")
+            known = sorted({a.id for a in scope.accounts} | {a.role for a in scope.accounts})
+            raise ValueError(f"unknown account role or id {key!r} (known: {known})")
         password = account.password(env)
         if not password:
-            raise ValueError(f"no password for role {role!r}: set {account.password_env} in .env.credentials")
+            raise ValueError(f"no password for account {key!r}: set {account.password_env} in .env.credentials")
         return password
 
     return SECRET_RE.sub(replace, value)
 
 
 def redact(text: str, scope: Scope, env: dict[str, str] | None = None) -> str:
-    """Mask every account password that appears in text the model will read."""
-    for account in scope.accounts:
-        password = account.password(env)
-        if password and len(password) >= 4:
-            text = text.replace(password, "***")
+    """Mask every account password (and the reset token) that appears in text the model will read."""
+    for secret in secrets_of(scope, env):
+        text = text.replace(secret, "***")
     return text
+
+
+def secrets_of(scope: Scope, env: dict[str, str] | None = None) -> list[str]:
+    """Configured secret values long enough to mask safely, longest first."""
+    values = [a.password(env) for a in scope.accounts]
+    if scope.reset:
+        values.append(scope.reset.token(env))
+    return sorted({v for v in values if v and len(v) >= 4}, key=len, reverse=True)
 
 
 def suite_path(root: Path, relative: str) -> Path:

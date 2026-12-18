@@ -1,4 +1,4 @@
-"""Command line entry point: run / resume / report / regress / check."""
+"""Command line entry point: run / resume / report / regress / eval / check."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import httpx
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .config import Engagement, Settings
+from .eval import run_eval
 from .graph import build_graph
 from .report import merge_defects, write_report
 from .sandbox_api import HttpSandboxApi
@@ -37,6 +38,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="stop after the test scope is written so you can review it, then `resume`",
     )
+    run.add_argument(
+        "--baseline",
+        metavar="RUN_ID",
+        help="incremental run: start from that run's map, test cases and suite; fix or triage tests that "
+        "fail now and automate only what is new or changed",
+    )
 
     resume = sub.add_parser("resume", help="continue a paused or interrupted run")
     resume.add_argument("run_id")
@@ -48,8 +55,37 @@ def _parser() -> argparse.ArgumentParser:
     regress.add_argument("run_id")
     regress.add_argument("--repeat", type=int, default=1)
 
+    evaluate = sub.add_parser("eval", help="score a run against known defects (e.g. demo/defects.yaml)")
+    evaluate.add_argument("run_id")
+    evaluate.add_argument("--truth", required=True, help="YAML with the known defects")
+    evaluate.add_argument("--active", help="comma-separated ids active in the run (default: the `default: true` ones)")
+
     sub.add_parser("check", help="verify sandbox connectivity, firewall and credentials")
     return p
+
+
+BASELINE_LISTS = (
+    "requirements",
+    "requirement_exclusions",
+    "questions",
+    "test_cases",
+    "retired_cases",
+    "scripts",
+    "notes",
+)
+
+
+def baseline_input(run_id: str, baseline_dir: Path) -> dict:
+    """Initial graph input of an incremental run: the baseline's map, requirements, cases and tests."""
+    results_path = baseline_dir / "results.json"
+    if not results_path.exists():
+        raise FileNotFoundError(f"{results_path} not found: the baseline run must have finished")
+    results = json.loads(results_path.read_text(encoding="utf-8"))
+    state: dict = {"run_id": run_id, "baseline": {"run_id": baseline_dir.name}}
+    state["features"] = [{**f, "change": "unchanged"} for f in results.get("features", [])]
+    for key in BASELINE_LISTS:
+        state[key] = results.get(key) or []
+    return state
 
 
 async def _execute(args: argparse.Namespace, settings: Settings, engagement: Engagement) -> int:
@@ -73,10 +109,18 @@ async def _execute(args: argparse.Namespace, settings: Settings, engagement: Eng
             print(f"report: {run_dir / 'report.md'}")
             return 0
 
-        await sandbox.activate(run_id)
+        baseline = getattr(args, "baseline", None)
+        if args.command == "run" and baseline:
+            if baseline == run_id:
+                print("--baseline must name another run", file=sys.stderr)
+                return 1
+            initial = baseline_input(run_id, settings.out_dir / baseline)
+        else:
+            initial = {"run_id": run_id}
+        await sandbox.activate(run_id, baseline if args.command == "run" else None)
         if args.command == "run":
-            log.info("run %s: %s", run_id, engagement.base_url)
-            await app.ainvoke({"run_id": run_id}, config)
+            log.info("run %s: %s%s", run_id, engagement.base_url, f" (baseline {baseline})" if baseline else "")
+            await app.ainvoke(initial, config)
         else:
             log.info("resuming %s", run_id)
             await app.ainvoke(None, config)
@@ -148,6 +192,15 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.from_env(max_features=getattr(args, "max_features", None))
     if args.command == "check":
         return asyncio.run(_check(settings))
+    if args.command == "eval":
+        active = {a.strip() for a in args.active.split(",") if a.strip()} if args.active else None
+        score = run_eval(settings.out_dir / args.run_id, Path(args.truth), active)
+        print(
+            f"recall {score['found']}/{score['planted']}, precision "
+            f"{score['confirmed_reports'] - len(score['false_positives'])}/{score['confirmed_reports']}, "
+            f"guarded {score['guarded']}/{score['found']}: {settings.out_dir / args.run_id / 'eval.md'}"
+        )
+        return 0
     if not settings.sandbox_token:
         print("SANDBOX_TOKEN is not set", file=sys.stderr)
         return 1

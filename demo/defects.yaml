@@ -1,0 +1,73 @@
+# Ground truth of the demo shop's deliberate defects, for `just eval <run-id>` (qa-agent eval).
+#
+# The shop activates the defects listed in DEMO_DEFECTS (default D1,D2,D3; `just demo-variant
+# D4,D5,D6` starts another set). The evaluator compares a run's confirmed defects with the active
+# entries: a reported defect matches an entry when any `match` regex (Python, case-insensitive)
+# finds the defect's title + expected + actual + steps text. `default: true` = active without
+# DEMO_DEFECTS. Keep this file OUT of demo/docs: the agent must never see it.
+defects:
+  - id: D1
+    title: Kod rabatowy RABAT10 można zastosować wielokrotnie
+    requirement: US-3
+    feature_hint: cart
+    default: true
+    match:
+      - '(rabat|kod|discount|code).{0,80}(wielokrotn|dwukrotn|dwa razy|ponown|kolejn|drugi raz|twice|multiple|again|more than once|stack|kumul)'
+      - '(wielokrotn|dwukrotn|dwa razy|ponown|twice|multiple|stack|kumul).{0,80}(rabat|kod|discount|code)'
+  - id: D2
+    title: Brak limitu 10 sztuk pozycji w koszyku
+    requirement: US-2
+    feature_hint: cart
+    default: true
+    match:
+      - '(ilo[sś][cć]|quantity|sztuk|items?).{0,80}(1[1-9]|[2-9]\d|\d{3,}|limit|max|powyżej 10|ponad 10|więcej niż 10|more than 10|above 10|over 10)'
+      - '(limit|maks|max).{0,40}10'
+  - id: D3
+    title: Darmowa dostawa kurierem nie obejmuje kwoty dokładnie 200,00 zł
+    requirement: US-4
+    feature_hint: checkout
+    default: true
+    match:
+      - '200[,.]00'
+      - '(darmow|bezpłatn|free).{0,60}(dostaw|kurier|delivery|shipping).{0,120}200'
+      - '(próg|threshold|granic|włącznie|inclusive).{0,80}200'
+  - id: D4
+    title: Kod pocztowy bez myślnika (00000) jest akceptowany
+    requirement: US-4
+    feature_hint: checkout
+    default: false
+    match:
+      - '(kod pocztowy|kodu pocztowego|postal|zip|post code).{0,120}(\d{5}|bez myślnika|without (a )?(dash|hyphen)|format)'
+      - '\b\d{5}\b.{0,80}(akcept|przyj|zaakcept|accepted|passes|valid)'
+  - id: D5
+    title: Klient widzi cudze zamówienie po zmianie numeru w adresie
+    requirement: US-5
+    feature_hint: orders
+    default: false
+    match:
+      - '(cudz|inn(ego|y) klient|obc|another (customer|user)|other (customer|user)|someone else).{0,80}(zamówieni|order)'
+      - '(zamówieni|order).{0,80}(cudz|inn(ego|y) klient|another (customer|user)|other (customer|user))'
+      - '\b(idor|broken access control)\b'
+  - id: D6
+    title: Kwota „Razem” w e-mailu z potwierdzeniem nie zawiera kosztu dostawy
+    requirement: US-7
+    feature_hint: order-confirmation
+    default: false
+    match:
+      - '(e-?mail|mail|wiadomo[sś]).{0,120}(razem|sum|total|kwot).{0,120}(dostaw|delivery|shipping)'
+      - '(razem|sum|total|kwot).{0,80}(e-?mail|mail).{0,120}(dostaw|delivery|shipping)'
+  - id: D7
+    title: Po zalogowaniu użytkownik nie wraca na stronę, z której przyszedł
+    requirement: US-1
+    feature_hint: login
+    default: false
+    match:
+      - '(logowan|zalogowan|login|log in|sign in).{0,120}(wraca|powrót|przekierow|redirect|return|next|/products|listę produktów|product list)'
+  - id: D8
+    title: Usunięcie ostatniej pozycji z koszyka nie usuwa zastosowanych rabatów
+    requirement: US-2
+    feature_hint: cart
+    default: false
+    match:
+      - '(ostatni|pust|opróżn|empty|last item|emptied).{0,160}(rabat|kod|discount|code)'
+      - '(rabat|kod|discount|code).{0,160}(ostatni|pust|opróżn|empty|last item|emptied)'

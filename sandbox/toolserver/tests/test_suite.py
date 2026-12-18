@@ -66,6 +66,47 @@ def test_suite_env_passes_credentials_and_base_url(scope: Scope) -> None:
     assert "OPENAI_API_KEY" not in env and env["PATH"] == "/bin"
 
 
+def test_suite_env_maps_roles_to_pool_accounts(tmp_path: Path) -> None:
+    f = tmp_path / "pool.yaml"
+    f.write_text(
+        "name: d\ntargets: [{url: 'http://shop:8080'}]\nmailbox: {url: 'http://mailpit:8025'}\naccounts:\n"
+        "  - {role: customer, username: anna@x.test, password_env: PW1}\n"
+        "  - {role: customer, username: jan@x.test, password_env: PW2}\n"
+        "  - {role: admin, username: admin@x.test, password_env: PW3}\n",
+        encoding="utf-8",
+    )
+    pool = Scope.load(f)
+    env = {"PW1": "one", "PW2": "two", "PW3": "three"}
+    default = suite_env(pool, env)
+    assert (default["QA_CUSTOMER_USERNAME"], default["QA_CUSTOMER_PASSWORD"]) == ("anna@x.test", "one")
+    assert default["QA_MAILBOX_URL"] == "http://mailpit:8025"
+    mapped = suite_env(pool, env, {"customer": "customer-2"})
+    assert (mapped["QA_CUSTOMER_USERNAME"], mapped["QA_CUSTOMER_PASSWORD"]) == ("jan@x.test", "two")
+    assert mapped["QA_ADMIN_USERNAME"] == "admin@x.test"
+    with pytest.raises(ValueError, match="unknown account id"):
+        suite_env(pool, env, {"customer": "nobody"})
+    with pytest.raises(ValueError, match="has role"):
+        suite_env(pool, env, {"customer": "admin"})
+
+
+def test_baseline_seeds_an_empty_suite_only(tmp_path: Path) -> None:
+    base = Run.open(tmp_path, "base", TEMPLATE)
+    (base.tests / "test_cart.py").write_text("# baseline test", encoding="utf-8")
+    (base.suite / "conftest.py").write_text("# baseline conftest", encoding="utf-8")
+    run = Run.open(tmp_path, "next", TEMPLATE, baseline="base")
+    assert run.seeded_from == "base" and run.downloads.is_dir()
+    assert (run.tests / "test_cart.py").read_text(encoding="utf-8") == "# baseline test"
+    assert (run.suite / "conftest.py").read_text(encoding="utf-8") == "# baseline conftest"
+    (run.tests / "test_cart.py").write_text("# maintained", encoding="utf-8")
+    again = Run.open(tmp_path, "next", TEMPLATE, baseline="base")
+    assert again.seeded_from is None
+    assert (run.tests / "test_cart.py").read_text(encoding="utf-8") == "# maintained"
+    with pytest.raises(ValueError, match="no suite"):
+        Run.open(tmp_path, "other", TEMPLATE, baseline="missing")
+    with pytest.raises(ValueError, match="invalid baseline"):
+        Run.open(tmp_path, "other", TEMPLATE, baseline="../base")
+
+
 def test_targets_are_checked(tmp_path: Path, scope: Scope) -> None:
     run = Run.open(tmp_path, "r2", TEMPLATE)
     runner = SuiteRunner(scope, {})
@@ -83,7 +124,9 @@ async def test_stability_classifies_tests(tmp_path: Path, scope: Scope, monkeypa
     runner = SuiteRunner(scope, {})
     rounds = iter([("passed", "failed", "failed"), ("passed", "passed", "failed")])
 
-    async def fake_run(_run: Run, paths: Any = None, keyword: Any = None, label: str = "") -> dict[str, Any]:
+    async def fake_run(
+        _run: Run, paths: Any = None, keyword: Any = None, label: str = "", accounts: Any = None
+    ) -> dict[str, Any]:
         outcomes = next(rounds)
         tests = [{"id": f"t{i}", "outcome": o, "cases": [f"C{i}"], "message": ""} for i, o in enumerate(outcomes)]
         return {"exit_code": 1, "timed_out": False, "elapsed_s": 1.0, "results_dir": label, "tests": tests}
