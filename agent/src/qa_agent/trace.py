@@ -119,4 +119,9 @@ def traceability(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 def cases_to_review(state: dict[str, Any]) -> list[dict[str, Any]]:
     """Cases whose expected result is not backed by a requirement: a human should confirm them."""
-    return [c for c in active_cases(state) if c.get("oracle", "requirement") != "requirement"]
+    return [c for c in active_cases(state) if c.get("oracle", "requirement") != "requirement" and not c.get("reviewed")]
+
+
+def answers_of(state: dict[str, Any]) -> dict[int, str]:
+    """question number (1-based) -> the latest operator answer."""
+    return {a["question"]: a["answer"] for a in state.get("answers", [])}

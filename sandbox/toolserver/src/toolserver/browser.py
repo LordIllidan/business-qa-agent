@@ -35,6 +35,9 @@ from .guard import check_url, redact
 from .scope import IPNetwork, Scope
 
 MAX_SNAPSHOT = 14_000
+DESKTOP_VIEWPORT = {"width": 1366, "height": 768}
+# Keys of a Playwright device descriptor that browser.new_context accepts.
+DEVICE_KEYS = ("viewport", "screen", "user_agent", "device_scale_factor", "is_mobile", "has_touch")
 SETTLE_MS = 3_000
 TRACKED_RESOURCES = {"document", "xhr", "fetch"}
 
@@ -54,6 +57,7 @@ class BrowserSession:
     console: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=100))
     blocked: deque[str] = field(default_factory=lambda: deque(maxlen=50))
     action_count: int = 0
+    device: str = ""
 
 
 class BrowserPool:
@@ -71,6 +75,8 @@ class BrowserPool:
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._sessions: dict[str, BrowserSession] = {}
+        # Device emulated per session name (browser_device); survives browser_reset of the session.
+        self._devices: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._min_interval = 60.0 / max(scope.actions_per_minute, 1)
         self._last_action = 0.0
@@ -86,17 +92,62 @@ class BrowserPool:
             existing = self._sessions.get(name)
             if existing and not existing.page.is_closed():
                 return existing
-            browser = await self._ensure_browser()
-            context = await browser.new_context(
-                viewport={"width": 1366, "height": 768}, locale=self.locale, ignore_https_errors=True
-            )
-            page = await context.new_page()
-            session = BrowserSession(name=name, context=context, page=page)
-            await context.route("**/*", self._router(session))
-            context.on("page", lambda p: self._adopt(session, p))
-            self._watch(session, page)
-            self._sessions[name] = session
-            return session
+            return await self._create(name)
+
+    async def _create(self, name: str, storage_state: Any = None) -> BrowserSession:
+        """New context for a session (caller holds the lock): route guard, watchers, device."""
+        browser = await self._ensure_browser()
+        device = self._devices.get(name, "")
+        options: dict[str, Any] = {"viewport": DESKTOP_VIEWPORT}
+        if device:
+            descriptor = (await self.devices())[device]
+            options = {key: descriptor[key] for key in DEVICE_KEYS if key in descriptor}
+        context = await browser.new_context(
+            **options, locale=self.locale, ignore_https_errors=True, storage_state=storage_state
+        )
+        page = await context.new_page()
+        session = BrowserSession(name=name, context=context, page=page, device=device)
+        await context.route("**/*", self._router(session))
+        context.on("page", lambda p: self._adopt(session, p))
+        self._watch(session, page)
+        self._sessions[name] = session
+        return session
+
+    async def devices(self) -> dict[str, dict[str, Any]]:
+        """Playwright's device descriptors ("iPhone 13", "Pixel 7", ...)."""
+        self._playwright = self._playwright or await async_playwright().start()
+        return self._playwright.devices
+
+    async def set_device(self, name: str, device: str) -> BrowserSession:
+        """Recreate the session's context emulating `device` ("" = desktop 1366x768). Cookies and
+        local storage carry over and the current URL is reopened, so a login survives the switch."""
+        device = device.strip()
+        if device:
+            known = await self.devices()
+            if device not in known:
+                hint = ", ".join(sorted(d for d in known if "landscape" not in d)[:12])
+                raise ValueError(f"unknown device {device!r}; e.g. {hint}")
+        async with self._lock:
+            old = self._sessions.pop(name, None)
+            url, state = "", None
+            if old is not None:
+                url = "" if old.page.is_closed() else old.page.url
+                try:
+                    state = await old.context.storage_state()
+                except PlaywrightError:
+                    state = None
+                await old.context.close()
+            if device:
+                self._devices[name] = device
+            else:
+                self._devices.pop(name, None)
+            session = await self._create(name, storage_state=state)
+        if url.startswith(("http://", "https://")):
+            try:
+                await session.page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            except PlaywrightError:
+                pass  # the snapshot shows where the page ended up
+        return session
 
     async def reset(self, name: str) -> None:
         async with self._lock:
@@ -105,8 +156,10 @@ class BrowserPool:
             await session.context.close()
 
     async def reset_all(self) -> None:
+        """Close every session and forget emulated devices (a new run starts on desktop)."""
         for name in list(self._sessions):
             await self.reset(name)
+        self._devices.clear()
 
     async def stop(self) -> None:
         await self.reset_all()

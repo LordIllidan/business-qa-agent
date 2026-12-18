@@ -55,3 +55,15 @@ Sklep internetowy z gadżetami firmowymi. Dokument jest źródłem oczekiwanych 
 - Na stronie zamówienia jest link „Pobierz potwierdzenie (CSV)”. Plik zawiera pozycje (produkt,
   ilość, cena, wartość), wiersz dostawy i wiersz „Razem” z tymi samymi kwotami co strona zamówienia.
 - Potwierdzenie CSV może pobrać tylko właściciel zamówienia i administrator.
+
+## US-8 Dostępność
+
+- Sklep spełnia WCAG 2.1 na poziomie AA: każde pole formularza ma etykietę, a każdy przycisk i
+  obraz niosący informację ma nazwę dostępną dla czytników ekranu (również przyciski z samą ikoną).
+- Cały proces zakupu (koszyk, zamówienie) da się przejść samą klawiaturą.
+
+## US-9 Wersja mobilna
+
+- Sklep działa na telefonach od szerokości ekranu 360 px: strony mieszczą się w szerokości ekranu,
+  bez przewijania w poziomie.
+- Na telefonie da się przejść cały proces zakupu, w tym kliknąć „Zamawiam i płacę”.

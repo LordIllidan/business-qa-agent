@@ -19,6 +19,8 @@ nobody asked for, problems caused by your own test data or timing.
 - Expected (with requirement id) vs actual (exact values/messages).
 - Oracle: `requirement` (cite `requirement_refs`), `observed` or `inferred`. A defect without a
   requirement is still valid when the expectation is obvious (wrong total, data loss, 5xx), but say so.
+- Category: `functional` (default), `accessibility` (WCAG: cite the axe rule id and the element),
+  `compatibility` (only in one browser or on the mobile device: name it, show it works elsewhere).
 - Evidence: action ids from browser tools (`a-<session>-NNN`), a screenshot of the wrong state,
   the failing test `test_x.py::test_y`.
 

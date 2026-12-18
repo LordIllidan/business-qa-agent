@@ -29,6 +29,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from playwright.async_api import Error as PlaywrightError
 
+from . import a11y
 from .browser import ActionLog, BrowserPool, describe, visible_text
 from .guard import check_action, check_url, expand_secrets, redact, secrets_of, suite_path
 from .lint import lint_source, lint_suite
@@ -107,6 +108,10 @@ and the regression suite (pytest + pytest-playwright) generated for it.
   the `account` fixture and use relative URLs (page.goto("/cart")); the base URL is configured.
 - Beyond the screen: browser_download (files), browser_fetch (API calls with the session's
   cookies), mail_list / mail_read (the test mailbox, when configured).
+- Accessibility: browser_a11y runs axe-core (WCAG 2.1 A/AA) on the current page; tests assert the
+  same with the `axe` fixture (axe.assert_clean(page)).
+- Mobile: browser_device(device="iPhone 13") emulates a phone in that session ("" = desktop).
+  run_tests runs every browser of target.yaml (+ the mobile device); ids end with [<variant>].
 """
 
 mcp = MCPServer("sandbox", instructions=INSTRUCTIONS)
@@ -172,6 +177,8 @@ async def scope_info() -> str:
             ],
             "mailbox": SCOPE.mailbox_url,
             "reset_hook": bool(SCOPE.reset),
+            "browsers": SCOPE.browsers,
+            "mobile_device": SCOPE.mobile_device,
             "run": run.run_id,
         }
     )
@@ -433,6 +440,54 @@ async def mail_read(message_id: str) -> str:
         return f"ERROR: {type(exc).__name__}: {exc}"
 
 
+_AXE: dict[str, str] = {}
+
+
+def _axe_source() -> str | None:
+    path = a11y.axe_path(SUITE_TEMPLATE)
+    if "js" not in _AXE:
+        if not path.exists():
+            return None
+        _AXE["js"] = path.read_text(encoding="utf-8")
+    return _AXE["js"]
+
+
+@mcp.tool()
+async def browser_a11y(session: str = "main", selector: str | None = None, tags: list[str] | None = None) -> str:
+    """Accessibility check of the current page with axe-core: violations with rule id, impact
+    (minor..critical), help text and URL, element count and a few target selectors with HTML.
+    Default tags: WCAG 2.0/2.1 A and AA. `selector` (CSS) limits the check to a part of the page."""
+    source = _axe_source()
+    if source is None:
+        return f"ERROR: axe-core not found at {a11y.axe_path(SUITE_TEMPLATE)} (vendored at image build time)"
+    browser = await POOL.session(session)
+    page = browser.page
+    try:
+        if not await page.evaluate("typeof window.axe === 'object'"):
+            await page.evaluate(source)
+        violations = await page.evaluate(a11y.RUN_JS, [selector, list(tags or a11y.DEFAULT_TAGS)])
+    except PlaywrightError as exc:
+        return f"ERROR: {redact(str(exc).splitlines()[0][:400], SCOPE)}"
+    return redact(a11y.summarize(violations, page.url), SCOPE)
+
+
+@mcp.tool()
+async def browser_device(session: str = "main", device: str = "") -> str:
+    """Emulate a Playwright device in this session (e.g. "iPhone 13", "Pixel 7", "iPad Mini"):
+    viewport, user agent, touch and pixel ratio. "" restores the desktop (1366x768). Cookies
+    (login) carry over and the current page is reopened; returns a fresh snapshot."""
+    try:
+        browser = await POOL.set_device(session, device)
+    except ValueError as exc:
+        return f"ERROR: {exc}"
+    viewport = browser.page.viewport_size or {}
+    head = f"device={browser.device or 'desktop'} viewport={viewport.get('width')}x{viewport.get('height')}"
+    try:
+        return head + "\n\n" + await POOL.snapshot(browser)
+    except PlaywrightError as exc:
+        return head + f"\nERROR: {str(exc).splitlines()[0][:400]}"
+
+
 @mcp.tool()
 async def browser_reset(session: str = "main") -> str:
     """Close the session's browser context: cookies, storage and login state are gone."""
@@ -489,14 +544,22 @@ async def list_tests() -> str:
 
 @mcp.tool()
 async def run_tests(
-    paths: list[str] | None = None, keyword: str | None = None, accounts: dict[str, str] | None = None
+    paths: list[str] | None = None,
+    keyword: str | None = None,
+    accounts: dict[str, str] | None = None,
+    browsers: list[str] | None = None,
+    device: str | None = None,
 ) -> str:
     """Run suite tests (e.g. ["test_cart.py"] or ["test_cart.py::test_discount_once"]); all when empty.
     `accounts` maps role -> account id (e.g. {"customer": "customer-2"}) so tests log in with the
-    account assigned to your session. Returns per-test outcome and failure message; traces of
+    account assigned to your session. `browsers` (chromium/firefox/webkit) and `device` (a
+    Playwright device for an extra chromium-mobile pass, "" = none) override target.yaml.
+    Returns per-test outcome, variant and failure message; ids end with [<variant>]; traces of
     failures are kept under results/."""
     try:
-        result = await RUNNER.run(current_run(), paths, keyword, accounts=accounts)
+        if device and device.strip() not in await POOL.devices():
+            raise ValueError(f"unknown device {device!r}")
+        result = await RUNNER.run(current_run(), paths, keyword, accounts=accounts, browsers=browsers, device=device)
     except ValueError as exc:
         return f"ERROR: {exc}"
     return _ok(result)

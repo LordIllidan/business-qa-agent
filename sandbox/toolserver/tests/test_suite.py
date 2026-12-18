@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 
 from toolserver.scope import Scope
-from toolserver.suite import Run, SuiteRunner, parse_junit, suite_env
+from toolserver.suite import Run, SuiteRunner, ini_addopts, mobile_name, parse_junit, suite_env, variant_of
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "suite-template"
 
@@ -135,3 +135,131 @@ async def test_stability_classifies_tests(tmp_path: Path, scope: Scope, monkeypa
     result = await runner.stability(run, 2)
     assert {t["id"]: t["status"] for t in result["tests"]} == {"t0": "passing", "t1": "flaky", "t2": "failing"}
     assert result["repeat"] == 2 and len(result["executions"]) == 2
+
+
+JUNIT_BROWSERS = """<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="pytest" tests="3">
+  <testcase classname="test_cart" name="test_add[chromium]" file="tests/test_cart.py" time="1"/>
+  <testcase classname="test_cart" name="test_add[firefox]" file="tests/test_cart.py" time="1"/>
+  <testcase classname="test_api" name="test_health" file="tests/test_api.py" time="0"/>
+</testsuite></testsuites>
+"""
+
+
+def test_parse_junit_variants(tmp_path: Path) -> None:
+    xml = tmp_path / "junit.xml"
+    xml.write_text(JUNIT_BROWSERS, encoding="utf-8")
+    desktop = parse_junit(xml)
+    assert [(t["id"], t["variant"]) for t in desktop] == [
+        ("tests/test_cart.py::test_add[chromium]", "chromium"),
+        ("tests/test_cart.py::test_add[firefox]", "firefox"),
+        ("tests/test_api.py::test_health", ""),
+    ]
+    mobile = parse_junit(xml, mobile=True)
+    assert [(t["id"], t["variant"]) for t in mobile][0] == (
+        "tests/test_cart.py::test_add[chromium-mobile]",
+        "chromium-mobile",
+    )
+    assert mobile[2]["id"] == "tests/test_api.py::test_health[chromium-mobile]"
+    assert {"id", "outcome", "message", "cases", "duration_s", "variant"} <= set(desktop[0])
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("test_x[chromium]", "test_x[chromium-mobile]"),
+        ("test_x[chromium-big]", "test_x[chromium-mobile-big]"),
+        ("test_x[big-chromium]", "test_x[big-chromium-mobile]"),
+        ("test_x[chromiumish]", "test_x[chromiumish-chromium-mobile]"),
+        ("test_x", "test_x[chromium-mobile]"),
+    ],
+)
+def test_mobile_name(name: str, expected: str) -> None:
+    assert mobile_name(name) == expected
+    assert variant_of(f"tests/t.py::{expected}") == "chromium-mobile"
+
+
+def test_variant_of() -> None:
+    assert variant_of("tests/t.py::test_x[webkit]") == "webkit"
+    assert variant_of("tests/t.py::test_x[case1-firefox]") == "firefox"
+    assert variant_of("tests/t.py::test_x[chromiumish]") == ""
+    assert variant_of("tests/t.py::test_x") == ""
+
+
+def test_ini_addopts_drops_runner_options(tmp_path: Path) -> None:
+    assert ini_addopts(tmp_path) is None
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = --browser chromium --tracing retain-on-failure --device=Pixel --browser=firefox"
+        " --screenshot only-on-failure\n",
+        encoding="utf-8",
+    )
+    assert ini_addopts(tmp_path) == ["--tracing", "retain-on-failure", "--screenshot", "only-on-failure"]
+    seeded = Run.open(tmp_path, "r4", TEMPLATE)
+    assert "--browser" not in (ini_addopts(seeded.suite) or [])
+
+
+def test_scope_browsers_and_mobile_device(tmp_path: Path, scope: Scope) -> None:
+    assert scope.browsers == ["chromium"] and scope.mobile_device is None
+    f = tmp_path / "multi.yaml"
+    f.write_text(
+        "name: d\ntargets: [{url: 'http://shop:8080'}]\nbrowsers: [Firefox, chromium, firefox]\n"
+        "mobile_device: ' iPhone 13 '\n",
+        encoding="utf-8",
+    )
+    multi = Scope.load(f)
+    assert multi.browsers == ["firefox", "chromium"] and multi.mobile_device == "iPhone 13"
+    f.write_text("name: d\ntargets: [{url: 'http://shop:8080'}]\nbrowsers: webkit\n", encoding="utf-8")
+    assert Scope.load(f).browsers == ["webkit"]
+    f.write_text("name: d\ntargets: [{url: 'http://shop:8080'}]\nbrowsers: [edge]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown browser"):
+        Scope.load(f)
+
+
+def test_passes_follow_target_and_overrides(tmp_path: Path) -> None:
+    f = tmp_path / "t.yaml"
+    f.write_text(
+        "name: d\ntargets: [{url: 'http://shop:8080'}]\nbrowsers: [chromium, webkit]\nmobile_device: Pixel 7\n",
+        encoding="utf-8",
+    )
+    runner = SuiteRunner(Scope.load(f), {})
+    assert runner.passes() == [
+        {"name": "desktop", "browsers": ["chromium", "webkit"], "device": None},
+        {"name": "mobile", "browsers": ["chromium"], "device": "Pixel 7"},
+    ]
+    assert runner.passes(["firefox"], "") == [{"name": "desktop", "browsers": ["firefox"], "device": None}]
+    assert runner.passes(None, "iPhone 13")[1]["device"] == "iPhone 13"
+    with pytest.raises(ValueError, match="unknown browser"):
+        runner.passes(["opera"])
+
+
+async def test_run_builds_one_pytest_call_per_pass(
+    tmp_path: Path, scope: Scope, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = Run.open(tmp_path, "r5", TEMPLATE)
+    runner = SuiteRunner(scope, {})
+    calls: list[list[str]] = []
+
+    async def fake_pytest(command: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, bool]:
+        calls.append(command)
+        junit = Path(next(c for c in command if c.startswith("--junitxml=")).split("=", 1)[1])
+        xml = JUNIT_BROWSERS
+        if "--device" in command:  # the mobile pass runs chromium only
+            xml = xml.replace(
+                '<testcase classname="test_cart" name="test_add[firefox]" file="tests/test_cart.py" time="1"/>', ""
+            )
+        junit.write_text(xml, encoding="utf-8")
+        return (1 if "--device" in command else 0), "ok", False
+
+    monkeypatch.setattr(runner, "_pytest", fake_pytest)
+    result = await runner.run(run, browsers=["chromium", "firefox"], device="iPhone 13")
+    assert len(calls) == 2
+    desktop, mobile = calls
+    assert desktop.count("--browser") == 2 and "firefox" in desktop and "--device" not in desktop
+    assert mobile[mobile.index("--device") + 1] == "iPhone 13" and mobile.count("--browser") == 1
+    addopts = next(c for c in desktop if c.startswith("addopts="))
+    assert "--browser" not in addopts and "--tracing" in addopts
+    assert result["exit_code"] == 1 and result["variants"] == ["chromium", "firefox", "chromium-mobile"]
+    assert result["device"] == "iPhone 13"
+    assert [t["variant"] for t in result["tests"]] == ["chromium", "firefox", "", "chromium-mobile", "chromium-mobile"]
+    assert len({t["id"] for t in result["tests"]}) == 5
+    assert {"exit_code", "timed_out", "elapsed_s", "results_dir", "tests", "output_tail"} <= set(result)

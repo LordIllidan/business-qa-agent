@@ -60,6 +60,8 @@ services:
       QA_CONCURRENCY: ${QA_CONCURRENCY:-1}
       QA_MAX_FEATURES: ${QA_MAX_FEATURES:-8}
       QA_REPEAT: ${QA_REPEAT:-2}
+      QA_MAX_JOURNEYS: ${QA_MAX_JOURNEYS:-4}
+      QA_BUDGET_USD: ${QA_BUDGET_USD:-}
       EGRESS_ALLOW: ${EGRESS_ALLOW:-}
     volumes:
       - ${TARGET_FILE:-./target.yaml}:/config/target.yaml:ro

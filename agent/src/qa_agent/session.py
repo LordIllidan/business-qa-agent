@@ -37,6 +37,7 @@ class SessionSpec:
     system_prompt: str
     prompt: str
     max_turns: int
+    budget_usd: float | None = None
 
 
 SessionRunner = Callable[[SessionSpec, Collector], Awaitable[SessionLog]]
@@ -90,6 +91,7 @@ def build_options(settings: Settings, spec: SessionSpec, collector: Collector) -
         skills="all",
         cwd=str(settings.workspace),
         max_turns=spec.max_turns,
+        max_budget_usd=spec.budget_usd,
         model=settings.model,
         effort=settings.effort,
         hooks={

@@ -18,6 +18,8 @@ description: Test design techniques and prioritisation for writing the test scop
 | End-to-end value | Happy path | the main business flow, asserted on the outcome (total, status, history) |
 
 | Values cross features (amount, status, owner) | End-to-end journey | the value at every hand-over: cart -> order -> e-mail -> admin list |
+| Accessibility (WCAG 2.1 AA, a requirement or a public-facing form) | `kind=accessibility` | axe check of each key screen and its error state; keyboard-only path of the main flow |
+| Mobile users (the application names a mobile device) | `kind=mobile` | the main flow on the device: every step reachable and tappable, totals visible |
 
 ## Oracle: where does the expected result come from?
 

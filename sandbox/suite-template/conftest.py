@@ -4,6 +4,7 @@ Run it against any environment:
     pip install -r requirements.txt && playwright install chromium
     QA_CUSTOMER_USERNAME=... QA_CUSTOMER_PASSWORD=... pytest --base-url https://staging.example.test
     QA_MAILBOX_URL=http://localhost:8025   # optional: Mailpit API for e-mail checks (`mailbox`)
+    pytest --browser firefox --browser webkit   # other browsers; --device "iPhone 13" emulates a phone
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -107,6 +109,58 @@ class Mailbox:
             if time.monotonic() > deadline:
                 raise AssertionError(f"no e-mail to={to!r} subject~{subject!r} within {timeout}s")
             time.sleep(0.5)
+
+
+AXE_TAGS = ("wcag2a", "wcag2aa", "wcag21a", "wcag21aa")
+AXE_IMPACTS = ("minor", "moderate", "serious", "critical")
+AXE_RUN = """async ([selector, tags]) => {
+  const result = await axe.run(selector || document, {runOnly: {type: "tag", values: tags}, resultTypes: ["violations"]});
+  return result.violations.map(v => ({
+    id: v.id, impact: v.impact, help: v.help, helpUrl: v.helpUrl,
+    nodes: v.nodes.map(n => ({target: n.target, html: n.html, impact: n.impact})),
+  }));
+}"""
+
+
+class Axe:
+    """Accessibility checks with axe-core (vendor/axe.min.js, or the file in QA_AXE_JS)."""
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+
+    def check(self, page: Any, selector: str | None = None, tags: list[str] | None = None) -> list[dict[str, Any]]:
+        """Violations on the current page: [{id, impact, help, helpUrl, nodes: [{target, html}]}]."""
+        if not page.evaluate("typeof window.axe === 'object'"):
+            page.evaluate(self.source)
+        return page.evaluate(AXE_RUN, [selector, list(tags or AXE_TAGS)])
+
+    def assert_clean(
+        self, page: Any, min_impact: str = "serious", selector: str | None = None, tags: list[str] | None = None
+    ) -> None:
+        """Fail when there are violations of impact `min_impact` or worse (minor < moderate < serious < critical)."""
+        if min_impact not in AXE_IMPACTS:
+            raise ValueError(f"unknown impact {min_impact!r} (use {', '.join(AXE_IMPACTS)})")
+        floor = AXE_IMPACTS.index(min_impact)
+        found = [
+            v
+            for v in self.check(page, selector, tags)
+            if v.get("impact") in AXE_IMPACTS and AXE_IMPACTS.index(v["impact"]) >= floor
+        ]
+        if found:
+            lines = [f"{len(found)} accessibility violation(s) at or above {min_impact!r} on {page.url}:"]
+            for v in found:
+                targets = ", ".join(" ".join(map(str, n.get("target") or [])) for n in v["nodes"][:3])
+                lines.append(f"- {v['id']} [{v['impact']}] {v['help']} ({len(v['nodes'])}): {targets} {v['helpUrl']}")
+            raise AssertionError("\n".join(lines))
+
+
+@pytest.fixture(scope="session")
+def axe() -> Axe:
+    """axe.check(page) -> violations; axe.assert_clean(page, min_impact="serious"). Skips without axe.min.js."""
+    path = Path(os.environ.get("QA_AXE_JS") or Path(__file__).resolve().parent / "vendor" / "axe.min.js")
+    if not path.exists():
+        pytest.skip(f"axe-core not found at {path} (set QA_AXE_JS or add vendor/axe.min.js)")
+    return Axe(path.read_text(encoding="utf-8"))
 
 
 @pytest.fixture

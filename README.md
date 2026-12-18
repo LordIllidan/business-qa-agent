@@ -105,16 +105,20 @@ just build
 just demo      # sklep demo (http://localhost:8080) + sandbox
 just check     # sandbox, firewall, uwierzytelnienie
 just run --review-scope        # zatrzyma się po Zakresie Testów
-#   przejrzyj runs/<run-id>/test-scope.md, potem:
+#   przejrzyj runs/<run-id>/test-scope.md, odpowiedz i popraw w runs/<run-id>/review.yaml, potem:
 just resume <run-id>
 just regress <run-id> --repeat 3   # sam zestaw regresji, bez LLM
 just eval <run-id>                 # wynik względem znanych defektów sklepu demo
+just export <run-id> --project SHOP   # pliki importu Xray / TestRail / Jira
+just trend                         # wyniki przebiegów i regresji w czasie
 ```
 
 W sklepie demo są trzy domyślnie włączone defekty względem `demo/docs/requirements.md`: kod rabatowy
 działa wielokrotnie, brak limitu 10 sztuk i darmowa dostawa „od 200 zł” liczona bez progu 200,00 zł.
 Pięć kolejnych (D4–D8: format kodu pocztowego, cudze zamówienie, suma w mailu bez dostawy, powrót po
-logowaniu, rabat po opróżnieniu koszyka) włącza `just demo-variant D4,D5,D6`.
+logowaniu, rabat po opróżnieniu koszyka) włącza `just demo-variant D4,D5,D6`. D9 (przycisk pomocy bez
+dostępnej nazwy, US-8) i D10 (przycisk zamówienia poza ekranem na telefonie, US-9) sprawdzają
+dostępność i widok mobilny: `just demo-variant D9,D10` z `mobile_device` w `target.yaml`.
 
 ## Pomiar skuteczności
 
@@ -130,6 +134,68 @@ logowaniu, rabat po opróżnieniu koszyka) włącza `just demo-variant D4,D5,D6`
 | verifier misses | znane defekty zgłoszone, ale odrzucone przez weryfikatora |
 
 Zmiany promptów i skilli warto porównywać na tym samym wariancie demo (koszt przebiegu jest w raporcie).
+
+## Przegląd zakresu (pauza)
+
+`just run --review-scope` zatrzymuje przebieg po Zakresie Testów i zapisuje `runs/<run-id>/review.yaml`
+z listą pytań i przypadków. Operator wypełnia to, co chce zmienić:
+
+| Sekcja | Działanie |
+|---|---|
+| `answers` | odpowiedź na pytanie `Qn` zastępuje założenie agenta; autor testów dostaje ją w kontekście |
+| `cases` | `confirm` (oczekiwanie jest poprawne, znika z „do potwierdzenia”), `drop` (wycofaj), `manual` (bez automatyzacji) |
+| `edit` | zmiana pól przypadku (oczekiwany wynik, kroki, priorytet, wymagania…) |
+| `exclude` | wyłączenie wymagania z zakresu, z powodem |
+| `add` | nowe przypadki operatora |
+| `notes` | wskazówki dla agenta (wiążące) |
+
+`just resume <run-id>` sprawdza cały plik (przy błędzie nic nie stosuje i wypisuje listę błędów),
+nanosi zmiany na stan i dopiero potem planuje sesje `author`. Zastosowany plik zmienia nazwę na
+`review.applied.yaml`.
+
+## Budżet
+
+`QA_BUDGET_USD` w `.env` albo `just run --budget 20` to twardy limit kosztu LLM całego przebiegu.
+Każda sesja dostaje część pozostałej kwoty jako `max_budget_usd` Agent SDK. Przy sesjach równoległych
+kwota jest rezerwowana, więc ich suma nie przekroczy limitu (SDK sprawdza budżet między turami, więc
+sesja może przekroczyć swoją część najwyżej o jedną turę). Gdy zostaje mniej niż 0,05 USD, kolejne
+sesje są pomijane. Testy i raport powstają dalej, a raport pokazuje koszt wobec budżetu i pominięte
+sesje. `just resume <id> --budget 30` podnosi limit wstrzymanego przebiegu.
+
+## Dostępność, przeglądarki, telefon
+
+- `browser_a11y` uruchamia axe-core (WCAG 2.1 A/AA) na bieżącej stronie, a test w zestawie robi to samo przez
+  `axe.assert_clean(page)`. Obraz sandboksa dołącza axe-core w przypiętej wersji ze sprawdzoną sumą
+  kontrolną (`suite/vendor/axe.min.js`), więc zestaw działa bez sieci.
+- `target.yaml`: `browsers: [chromium, firefox, webkit]` uruchamia zestaw w każdej przeglądarce, a
+  `mobile_device: "iPhone 13"` dodaje przebieg Chromium z emulacją telefonu (wyniki `test_x[chromium-mobile]`).
+  Raport pokazuje wynik dla każdej przeglądarki osobno.
+- `browser_device` przełącza sesję eksploracji na emulację telefonu bez utraty logowania.
+- Defekty mają kategorię: `functional`, `accessibility` albo `compatibility`.
+
+## Eksport i CI
+
+`just export <run-id> --project SHOP` zapisuje w `runs/<run-id>/export/`:
+
+| Plik | Do czego |
+|---|---|
+| `xray-tests.json` | import testów do Xray (bulk import, testy manualne z krokami, folder = funkcja) |
+| `testrail-cases.csv` | import przypadków do TestRail (CSV) |
+| `jira-defects.json` | potwierdzone defekty dla Jira (`POST /rest/api/2/issue/bulk`) |
+| `junit/` | wyniki ostatniego uruchomienia zestawu (import wykonania do Xray i TestRail, id przypadków jako właściwości) |
+| `README.md` | gotowe komendy `curl` i `trcli` |
+
+Nic nie jest wysyłane automatycznie. Kontener agenta nie ma dostępu do tych usług i nie zna ich
+haseł, więc wysyłkę uruchamia człowiek.
+
+`examples/github-actions/qa-regression.yml` uruchamia zestaw regresji w CI repozytorium aplikacji:
+w dni robocze w nocy i na żądanie, w Chromium, Firefoxie i WebKit. W podsumowaniu joba są czerwone
+testy z id przypadków, a w artefaktach junit, trace'y i zrzuty. Instrukcja jest w nagłówku pliku.
+
+`just trend` zbiera wszystkie przebiegi (`results.json`) i ponowne uruchomienia `regress`
+(`regression-*.json`) do `runs/trend.md` (i `trend.json`). Dla każdej aplikacji pokazuje testy,
+spełnione wymagania, defekty i koszt, a także które testy zaczęły nie przechodzić albo zostały
+naprawione od poprzedniego wpisu.
 
 ## Tryb przyrostowy
 
@@ -170,6 +236,9 @@ przypadki i wycofuje nieaktualne, a `author` pisze testy tylko dla przypadków b
 | `transcripts/`, `results.json` | pełne logi sesji i wszystkie rekordy jako dane (wejście dla `--baseline` i `eval`) |
 | `docs-snapshot/` | kopia dokumentów z chwili przebiegu (różnica w trybie przyrostowym) |
 | `eval.md` / `eval.json` | wynik `just eval` |
+| `review.yaml` | poprawki operatora podczas pauzy (po zastosowaniu: `review.applied.yaml`) |
+| `export/` | pliki importu Xray, TestRail i Jira (`just export`) |
+| `regression-*.json` | wyniki `just regress` (wejście dla `just trend`) |
 
 Kod wyjścia `run`: 2, gdy są potwierdzone defekty, więc nadaje się do CI. Kod wyjścia `regress`:
 1, gdy któryś test nie przechodzi.
@@ -202,10 +271,10 @@ Gdy Docker zgłasza „all predefined address pools have been fully subnetted”
 (`networks.lab.ipam.config[0].subnet`).
 
 Na Windowsie testy uruchamiaj przez `uv run python -m pytest`, bo Smart App Control blokuje świeży
-`pytest.exe`.
+`pytest.exe`. Gdy blokuje też biblioteki DLL z `.venv`, `just test-docker` uruchamia testy i ruff
+agenta w kontenerze Linux.
 
 Pomysły na dalszy rozwój:
-- edycja przypadków i odpowiedzi na pytania podczas pauzy `--review-scope` (wczytanie przy `resume`);
-- eksport do Jira, Xray i TestRail przez API, akcja GitHub Actions dla `regress`, trend wyników między przebiegami;
-- twardy budżet kosztu przebiegu;
-- dostępność (axe), Firefox i WebKit, widok mobilny.
+- wysyłka eksportu przez API trackerów (osobny kontener z ich poświadczeniami);
+- testy wydajności ścieżek krytycznych (czasy odpowiedzi w zestawie);
+- porównanie wizualne zrzutów ekranu między przebiegami.

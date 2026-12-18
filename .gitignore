@@ -13,3 +13,4 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 compose.override.yaml
+sandbox/suite-template/vendor/

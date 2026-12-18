@@ -102,10 +102,13 @@ ORDER_IDS = itertools.count(1001)  # never reused, also not after /__reset
 
 STYLE = """
 body{font-family:system-ui,sans-serif;max-width:860px;margin:1rem auto;padding:0 1rem;color:#222}
-nav{display:flex;gap:1rem;padding:.5rem 0;border-bottom:1px solid #ccc;margin-bottom:1rem}
+nav{display:flex;flex-wrap:wrap;gap:1rem;padding:.5rem 0;border-bottom:1px solid #ccc;margin-bottom:1rem}
 table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #eee;padding:.4rem;text-align:left}
 .error{color:#b00020}.ok{color:#1b5e20}label{display:block;margin:.5rem 0}
+.hint{border:1px solid #888;border-radius:50%;width:1.6rem;height:1.6rem;padding:0;background:#fff;cursor:pointer}
 """
+# D10: on narrow screens a layout rule pushes the order button off the left edge of the page.
+MOBILE_DEFECT_STYLE = "@media (max-width:480px){.checkout-submit{position:absolute;left:-100vw}}"
 
 
 def money(value: Decimal) -> str:
@@ -148,6 +151,17 @@ def confirmation_csv(order: Order) -> bytes:
     return ("\ufeff" + buffer.getvalue()).encode("utf-8")
 
 
+def postal_hint() -> str:
+    """Help toggle next to the postal code. D9: an icon-only button without an accessible name."""
+    toggle = "var h=document.getElementById('postal-hint');h.hidden=!h.hidden"
+    name = "" if defect("D9") else ' aria-label="Pomoc: format kodu pocztowego"'
+    icon = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5" fill="#555"/></svg>'
+    return (
+        f'<button type="button" class="hint"{name} onclick="{toggle}">{icon}</button>'
+        '<p id="postal-hint" hidden>Format: 00-000, np. 00-950.</p>'
+    )
+
+
 def page(title: str, body: str, user: User | None) -> bytes:
     links = '<a href="/products">Produkty</a>'
     if user:
@@ -158,8 +172,10 @@ def page(title: str, body: str, user: User | None) -> bytes:
     else:
         links += ' <a href="/login">Zaloguj</a>'
     doc = (
-        f'<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>{html.escape(title)} - Demo Shop</title>'
-        f"<style>{STYLE}</style></head><body><nav>{links}</nav><main><h1>{html.escape(title)}</h1>{body}</main></body></html>"
+        f'<!doctype html><html lang="pl"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{html.escape(title)} - Demo Shop</title>"
+        f"<style>{STYLE}{MOBILE_DEFECT_STYLE if defect('D10') else ''}</style></head><body><nav>{links}</nav><main><h1>{html.escape(title)}</h1>{body}</main></body></html>"
     )
     return doc.encode()
 
@@ -390,11 +406,12 @@ class Handler(BaseHTTPRequestHandler):
             + field_html("name", "Imię i nazwisko")
             + field_html("street", "Ulica i numer")
             + field_html("postal", "Kod pocztowy")
+            + postal_hint()
             + field_html("city", "Miasto")
             + f'<label>Sposób dostawy <select name="delivery">{options}</select></label>'
             + '<label><input type="checkbox" name="terms" value="1"> Akceptuję regulamin</label>'
             + (f'<span class="error">{errors["terms"]}</span>' if "terms" in errors else "")
-            + "<button>Zamawiam i płacę</button></form>"
+            + '<button class="checkout-submit">Zamawiam i płacę</button></form>'
         )
         self.send(page("Zamówienie", body, user), HTTPStatus.UNPROCESSABLE_ENTITY if errors else HTTPStatus.OK)
 
