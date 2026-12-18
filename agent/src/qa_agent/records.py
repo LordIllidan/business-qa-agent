@@ -262,9 +262,10 @@ def build_tools(collector: Collector) -> list[SdkMcpTool[Any]]:
         "add_test_case",
         "Add one test case to the scope. The id is assigned (TC-<feature>-NN). Steps and expected result "
         "are written for a business reader; automate=false for cases that need a human (e.g. e-mails, print).",
-        _schema(TestCase, {"id"}),
+        _schema(TestCase, {"id", "reviewed"}),
     )
     async def add_test_case(args: dict[str, Any]) -> dict[str, Any]:
+        args = {k: v for k, v in args.items() if k != "reviewed"}
         feature_id = str(args.get("feature_id", ""))
         if c.known_features and feature_id not in c.known_features:
             return _err(f"unknown feature_id {feature_id!r}; known: {sorted(c.known_features)}")

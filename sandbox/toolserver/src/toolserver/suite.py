@@ -11,9 +11,11 @@ A run lives in /out/<run_id>/ (bind-mounted to ./runs on the host):
 from __future__ import annotations
 
 import asyncio
+import configparser
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import sys
@@ -25,10 +27,15 @@ from pathlib import Path
 from typing import Any
 
 from .guard import redact, suite_path
-from .scope import Account, Scope
+from .scope import Account, Scope, parse_browsers
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 MAX_OUTPUT = 6_000
+MOBILE = "chromium-mobile"
+# pytest-playwright adds the browser to the test id: test_x[chromium], test_x[firefox-param]...
+VARIANT_RE = re.compile(r"(?:^|-)(chromium-mobile|chromium|firefox|webkit)(?=-|$)")
+# Options the runner sets itself (per pass), stripped from the suite's pytest.ini addopts.
+RUNNER_OPTIONS = ("--browser", "--device")
 
 
 def stamp() -> str:
@@ -125,7 +132,56 @@ def suite_env(
     return out
 
 
-def parse_junit(xml_path: Path) -> list[dict[str, Any]]:
+def mobile_name(name: str) -> str:
+    """Test name of the mobile pass: the [chromium] browser param becomes [chromium-mobile]; a test
+    without a browser param (no page fixture) gets one, so ids of both passes stay distinct."""
+    match = re.fullmatch(r"(.*)\[(.*)\]", name)
+    if not match:
+        return f"{name}[{MOBILE}]"
+    params = match.group(2)
+    replaced, count = re.subn(r"(?:^|(?<=-))chromium(?=-|$)", MOBILE, params, count=1)
+    return f"{match.group(1)}[{replaced if count else params + '-' + MOBILE}]"
+
+
+def variant_of(test_id: str) -> str:
+    """chromium / firefox / webkit / chromium-mobile from the trailing [..] of a test id; "" when the
+    test has no browser param (e.g. an API-only test without the page fixture)."""
+    match = re.search(r"\[([^\[\]]*)\]$", test_id)
+    found = VARIANT_RE.search(match.group(1)) if match else None
+    return found.group(1) if found else ""
+
+
+def ini_addopts(suite: Path) -> list[str] | None:
+    """The suite's pytest.ini addopts without --browser/--device (the runner sets them per pass);
+    None when pytest.ini has no addopts."""
+    ini = suite / "pytest.ini"
+    if not ini.exists():
+        return None
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(ini.read_text(encoding="utf-8"))
+    except configparser.Error:
+        return None
+    if not parser.has_option("pytest", "addopts"):
+        return None
+    tokens = shlex.split(parser.get("pytest", "addopts"))
+    out: list[str] = []
+    skip = False
+    for token in tokens:
+        if skip:
+            skip = False
+            continue
+        if token in RUNNER_OPTIONS:
+            skip = True
+            continue
+        if token.startswith(tuple(f"{o}=" for o in RUNNER_OPTIONS)):
+            continue
+        out.append(token)
+    return out
+
+
+def parse_junit(xml_path: Path, mobile: bool = False) -> list[dict[str, Any]]:
+    """Per-test results; `mobile` marks the device pass (ids get the chromium-mobile variant)."""
     if not xml_path.exists():
         return []
     tests = []
@@ -139,9 +195,12 @@ def parse_junit(xml_path: Path) -> list[dict[str, Any]]:
                 message = (node.get("message") or node.text or "")[:1500]
                 break
         cases = [p.get("value", "") for p in case.iter("property") if p.get("name") == "case"]
+        name = case.get("name") or ""
+        test_id = f"{file}::{mobile_name(name) if mobile else name}"
         tests.append(
             {
-                "id": f"{file}::{case.get('name')}",
+                "id": test_id,
+                "variant": variant_of(test_id),
                 "outcome": outcome,
                 "message": message,
                 "cases": cases,
@@ -173,6 +232,16 @@ class SuiteRunner:
             targets.append(f"{rel}::{test_name}" if test_name else rel)
         return targets
 
+    def passes(self, browsers: list[str] | None = None, device: str | None = None) -> list[dict[str, Any]]:
+        """Executions of one suite run: all browsers in one pytest call, plus the mobile pass.
+        `browsers`/`device` override target.yaml; device "" disables the mobile pass."""
+        names = parse_browsers(browsers) if browsers is not None else list(self.scope.browsers)
+        mobile = self.scope.mobile_device if device is None else (device.strip() or None)
+        out: list[dict[str, Any]] = [{"name": "desktop", "browsers": names, "device": None}]
+        if mobile:
+            out.append({"name": "mobile", "browsers": ["chromium"], "device": mobile})
+        return out
+
     async def run(
         self,
         run: Run,
@@ -180,55 +249,86 @@ class SuiteRunner:
         keyword: str | None = None,
         label: str = "adhoc",
         accounts: dict[str, str] | None = None,
+        browsers: list[str] | None = None,
+        device: str | None = None,
     ) -> dict[str, Any]:
         targets = self.resolve_targets(run, paths)
         env = suite_env(self.scope, self.env, accounts)
+        passes = self.passes(browsers, device)
         async with self._lock:
             out = run.results / f"{stamp()}-{label}-{secrets.token_hex(2)}"
             out.mkdir(parents=True, exist_ok=True)
-            junit = out / "junit.xml"
-            command = [
-                sys.executable,
-                "-m",
-                "pytest",
-                *targets,
-                "-p",
-                "no:cacheprovider",
-                f"--junitxml={junit}",
-                f"--base-url={self.scope.base_url}",
-                f"--output={out / 'artifacts'}",
-                "-q",
-                "-rN",
-            ]
-            if keyword:
-                command += ["-k", keyword]
+            addopts = ini_addopts(run.suite)
             started = time.monotonic()
-            proc = await asyncio.create_subprocess_exec(
-                *command,
-                cwd=run.suite,
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                stdin=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            tests: list[dict[str, Any]] = []
+            outputs: list[str] = []
+            exit_code: int | None = 0
             timed_out = False
-            try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=self.timeout_s)
-            except TimeoutError:
-                timed_out = True
-                os.killpg(proc.pid, signal.SIGKILL)
-                stdout, _ = await proc.communicate()
-            output = redact(stdout.decode("utf-8", errors="replace"), self.scope, self.env)
-            (out / "output.txt").write_text(output, encoding="utf-8")
+            for spec in passes:
+                mobile = spec["device"] is not None
+                suffix = "-mobile" if mobile else ""
+                junit = out / f"junit{suffix}.xml"
+                command = [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    *targets,
+                    "-p",
+                    "no:cacheprovider",
+                    f"--junitxml={junit}",
+                    f"--base-url={self.scope.base_url}",
+                    f"--output={out / ('artifacts' + suffix)}",
+                    "-q",
+                    "-rN",
+                ]
+                if addopts is not None:
+                    command += ["-o", f"addopts={shlex.join(addopts)}"]
+                for browser in spec["browsers"]:
+                    command += ["--browser", browser]
+                if mobile:
+                    command += ["--device", spec["device"]]
+                if keyword:
+                    command += ["-k", keyword]
+                code, output, expired = await self._pytest(command, run.suite, env)
+                timed_out = timed_out or expired
+                if exit_code == 0 or exit_code is None:
+                    exit_code = code
+                (out / f"output{suffix}.txt").write_text(output, encoding="utf-8")
+                header = f"== {spec['name']}: {', '.join(spec['browsers'])}" + (
+                    f" ({spec['device']})" if mobile else ""
+                )
+                outputs.append(f"{header}\n{output}" if len(passes) > 1 else output)
+                tests += parse_junit(junit, mobile=mobile)
+            output = "\n".join(outputs)
             return {
-                "exit_code": proc.returncode,
+                "exit_code": exit_code,
                 "timed_out": timed_out,
                 "elapsed_s": round(time.monotonic() - started, 1),
                 "results_dir": out.relative_to(run.root).as_posix(),
-                "tests": parse_junit(junit),
+                "tests": tests,
                 "output_tail": output[-MAX_OUTPUT:],
+                "variants": [b for spec in passes for b in ([MOBILE] if spec["device"] else spec["browsers"])],
+                "device": next((spec["device"] for spec in passes if spec["device"]), None),
             }
+
+    async def _pytest(self, command: list[str], cwd: Path, env: dict[str, str]) -> tuple[int | None, str, bool]:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=cwd,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=self.timeout_s)
+        except TimeoutError:
+            timed_out = True
+            os.killpg(proc.pid, signal.SIGKILL)
+            stdout, _ = await proc.communicate()
+        return proc.returncode, redact(stdout.decode("utf-8", errors="replace"), self.scope, self.env), timed_out
 
     async def stability(self, run: Run, repeat: int) -> dict[str, Any]:
         """Run the whole suite `repeat` times; classify each test as passing, flaky or failing."""
@@ -236,10 +336,12 @@ class SuiteRunner:
         outcomes: dict[str, list[str]] = {}
         cases: dict[str, list[str]] = {}
         messages: dict[str, str] = {}
+        variants: dict[str, str] = {}
         for execution in executions:
             for test in execution["tests"]:
                 outcomes.setdefault(test["id"], []).append(test["outcome"])
                 cases[test["id"]] = test["cases"]
+                variants[test["id"]] = test.get("variant") or variant_of(test["id"])
                 if test["message"]:
                     messages[test["id"]] = test["message"]
         tests = []
@@ -249,6 +351,7 @@ class SuiteRunner:
             tests.append(
                 {
                     "id": test_id,
+                    "variant": variants[test_id],
                     "status": status,
                     "outcomes": seen,
                     "cases": cases[test_id],
@@ -257,6 +360,7 @@ class SuiteRunner:
             )
         return {
             "repeat": len(executions),
+            "variants": executions[0].get("variants", []),
             "tests": tests,
             "executions": [
                 {k: e[k] for k in ("exit_code", "timed_out", "elapsed_s", "results_dir")} for e in executions

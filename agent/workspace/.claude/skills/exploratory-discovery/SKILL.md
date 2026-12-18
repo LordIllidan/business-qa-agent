@@ -22,6 +22,10 @@ user achieves ("place an order"), not a page ("/checkout").
 - **Outside-the-screen tour**: what the flow sends or produces: e-mails (`mail_list`, `mail_read`),
   documents (`browser_download`: CSV/PDF text), API state (`browser_fetch` with the session's
   cookies). Compare their values with the screen.
+- **Accessibility tour**: `browser_a11y` on each key screen and its error state (submit an empty
+  form first); serious/critical violations on a main path are defects (`category=accessibility`).
+- **Mobile tour** (when the application names a device): `browser_device(session="<feature>-mobile",
+  device=...)`, then the main path: can every step be reached and tapped, is anything cut off?
 - **Journey tour**: follow one business object across features and roles (customer orders ->
   admin sees and cancels -> customer sees the new status).
 

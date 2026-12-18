@@ -49,6 +49,10 @@ class Engagement(BaseModel):
     rules: str = ""
     mailbox: Mailbox | None = None
     reset: dict | None = None
+    # The suite runs in every listed browser; mobile_device adds a Chromium pass emulating that
+    # Playwright device (the sandbox reads the same keys).
+    browsers: list[Literal["chromium", "firefox", "webkit"]] = Field(default_factory=lambda: ["chromium"])
+    mobile_device: str | None = None
     limits: Limits = Field(default_factory=Limits)
 
     @model_validator(mode="after")
@@ -127,6 +131,12 @@ class Engagement(BaseModel):
                 "E-mails the application sends land in a test mailbox: read them with mail_list / mail_read;",
                 "tests use the `mailbox` fixture.",
             ]
+        variants = ", ".join(self.browsers) + (f", mobile: {self.mobile_device}" if self.mobile_device else "")
+        lines += ["", f"The regression suite runs in: {variants}."]
+        if self.mobile_device:
+            lines.append(
+                f"Mobile users matter: check the main paths with browser_device(device={self.mobile_device!r})."
+            )
         if self.reset:
             lines += ["", "The environment is reset to its seed data before the run and before the final suite run."]
         if self.focus:
@@ -151,6 +161,7 @@ class Settings(BaseModel):
     concurrency: int = 1
     max_features: int = 8
     repeat: int = 2
+    budget_usd: float | None = None
     max_turns: dict[str, int] = Field(
         default_factory=lambda: {
             "discover": 80,
@@ -184,6 +195,7 @@ class Settings(BaseModel):
             "max_features": int(os.environ.get("QA_MAX_FEATURES", "8")),
             "max_journeys": int(os.environ.get("QA_MAX_JOURNEYS", "4")),
             "repeat": int(os.environ.get("QA_REPEAT", "2")),
+            "budget_usd": float(os.environ["QA_BUDGET_USD"]) if os.environ.get("QA_BUDGET_USD") else None,
             "workspace": Path(os.environ.get("QA_WORKSPACE", "/app/workspace")),
         }
         values.update({k: v for k, v in overrides.items() if v is not None})

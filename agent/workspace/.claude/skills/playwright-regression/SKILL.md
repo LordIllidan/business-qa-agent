@@ -40,6 +40,7 @@ def test_discount_code_applies_only_once(page: Page, account) -> None:
 | `account("<role>")` | `(username, password)` of the role; the runner maps each role to one account of the pool |
 | `unique("prefix")` | data that never collides with earlier runs (`order-3fa2c1`) |
 | `cleanup(fn, *args)` | undo what the test created; runs at teardown in reverse order, even when the test fails |
+| `axe` | accessibility: `axe.assert_clean(page)` fails on serious/critical WCAG 2.1 A/AA violations (`min_impact=`, `selector=` to narrow); `axe.check(page)` returns the violations |
 | `mailbox` | test mailbox: `mailbox.wait_for(to=email, subject=r"zamówienia nr 1042")` returns `{id, subject, to, from_, text, html}`; skipped when no mailbox is configured |
 
 ## Beyond the screen
@@ -96,6 +97,9 @@ def test_confirmation_email_and_csv_match_the_order(page: Page, account, mailbox
 - Run the file after each change (`run_tests(["test_x.py"], accounts={...})` with the accounts of
   your session); read the failure message, fix the test if the test is wrong (locator, timing,
   data), not the expectation.
+- Browsers: the suite runs in every browser of the application and, when it names one, on a mobile
+  device (`[chromium-mobile]`). Write steps that work everywhere (no hover-only menus, no fixed
+  viewport assumptions); a `kind=mobile` case may check the narrow layout explicitly.
 - `write_test` answers with lint findings (the same check gates the run): errors = missing
   `@pytest.mark.case`, no assertion, `time.sleep` / `wait_for_timeout`, XPath, a literal password;
   warnings = CSS selectors, `.nth()/.first/.last`, absolute URLs, `force=True`. Fix errors before

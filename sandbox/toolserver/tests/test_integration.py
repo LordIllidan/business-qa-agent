@@ -204,3 +204,83 @@ async def test_run_tests_uses_the_assigned_pool_account() -> None:
     result = json.loads(await server.run_tests(["test_pool.py"], accounts={"customer": "customer-2"}))
     assert [t["outcome"] for t in result["tests"]] == ["passed"], result["output_tail"]
     assert "ERROR" in await server.run_tests(["test_pool.py"], accounts={"customer": "nobody"})
+
+
+async def open_checkout(session: str) -> str:
+    await login(session, "anna@example.test", "${secret:customer}")
+    snap = await server.browser_open("/products", session=session)
+    await server.browser_click(ref_of(snap, "button", "Dodaj do koszyka: Notes A5"), session=session)
+    return await server.browser_open("/checkout", session=session)
+
+
+async def test_a11y_reports_the_unnamed_button_of_d9() -> None:
+    await open_checkout("a11y")
+    browser = await server.POOL.session("a11y")
+    d9 = await browser.page.locator("button.hint:not([aria-label])").count() > 0
+    report = await server.browser_a11y(session="a11y")
+    assert report.startswith("axe: "), report
+    if d9:
+        assert "- button-name [critical]" in report and "* .hint: <button" in report, report
+    else:
+        assert "button-name" not in report, report
+    scoped = await server.browser_a11y(session="a11y", selector="nav", tags=["wcag2a"])
+    assert "button-name" not in scoped
+
+
+async def test_browser_device_emulates_a_phone_and_keeps_the_login() -> None:
+    snap = await open_checkout("phone")
+    assert "Zamawiam i płacę" in snap
+    result = await server.browser_device(session="phone", device="iPhone 13")
+    assert result.startswith("device=iPhone 13 viewport=390x664"), result[:300]
+    assert "Zalogowano: Anna Nowak" in result and "/checkout" in result  # cookies and URL carried over
+    browser = await server.POOL.session("phone")
+    assert await browser.page.evaluate("window.innerWidth") == 390
+    assert await browser.page.evaluate("document.documentElement.scrollWidth") <= 390  # US-9: no sideways scroll
+    assert await browser.page.evaluate("navigator.maxTouchPoints") > 0
+    box = await browser.page.get_by_role("button", name="Zamawiam i płacę").bounding_box()
+    d10 = await browser.page.evaluate("[...document.styleSheets].some(s => s.ownerNode.textContent.includes('-100vw'))")
+    assert box is not None and (box["x"] < 0) == d10  # D10 pushes the button off-screen below 480px
+    assert "out of scope" in await server.browser_open("https://example.com/", session="phone")  # guard still on
+
+    assert "unknown device 'Nokia 3310'" in await server.browser_device(session="phone", device="Nokia 3310")
+    desktop = await server.browser_device(session="phone", device="")
+    assert desktop.startswith("device=desktop viewport=1366x768"), desktop[:300]
+
+
+BROWSERS_TEST = """
+import pytest
+from playwright.sync_api import Page, expect
+
+
+@pytest.mark.case("TC-products-01")
+def test_products_list(page: Page) -> None:
+    page.goto("/products")
+    expect(page.get_by_role("heading", name="Produkty")).to_be_visible()
+
+
+@pytest.mark.case("TC-a11y-01")
+def test_login_page_accessible(page: Page, axe) -> None:
+    page.goto("/login")
+    assert isinstance(axe.check(page), list)
+    axe.assert_clean(page, min_impact="critical")
+"""
+
+
+async def test_suite_runs_every_browser_and_the_mobile_pass() -> None:
+    await server.write_test("test_browsers.py", BROWSERS_TEST)
+    result = json.loads(await server.run_tests(["test_browsers.py"], browsers=["chromium", "firefox"], device=""))
+    assert result["variants"] == ["chromium", "firefox"], result
+    by_id = {t["id"]: t for t in result["tests"]}
+    assert set(by_id) == {
+        f"tests/test_browsers.py::{name}[{browser}]"
+        for name in ("test_products_list", "test_login_page_accessible")
+        for browser in ("chromium", "firefox")
+    }, result["output_tail"]
+    assert all(t["outcome"] == "passed" for t in result["tests"]), result["output_tail"]
+    assert {t["variant"] for t in result["tests"]} == {"chromium", "firefox"}
+
+    mobile = json.loads(await server.run_tests(["test_browsers.py::test_products_list"], device="iPhone 13"))
+    assert mobile["variants"] == [*server.SCOPE.browsers, "chromium-mobile"] and mobile["device"] == "iPhone 13"
+    assert "tests/test_browsers.py::test_products_list[chromium-mobile]" in {t["id"] for t in mobile["tests"]}
+    assert all(t["outcome"] == "passed" for t in mobile["tests"]), mobile["output_tail"]
+    assert "ERROR" in await server.run_tests(["test_browsers.py"], device="Nokia 3310")

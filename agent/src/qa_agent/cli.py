@@ -1,4 +1,4 @@
-"""Command line entry point: run / resume / report / regress / eval / check."""
+"""Command line entry point: run / resume / report / regress / eval / export / trend / check."""
 
 from __future__ import annotations
 
@@ -10,16 +10,21 @@ import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from .budget import Budget
 from .config import Engagement, Settings
 from .eval import run_eval
+from .export import export_run
 from .graph import build_graph
 from .report import merge_defects, write_report
+from .review import ReviewError, apply_review, review_template
 from .sandbox_api import HttpSandboxApi
 from .session import make_claude_runner
+from .trend import write_trend
 
 log = logging.getLogger("qa_agent")
 
@@ -38,6 +43,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="stop after the test scope is written so you can review it, then `resume`",
     )
+    run.add_argument("--budget", type=float, metavar="USD", help="hard cap on the run's LLM cost (QA_BUDGET_USD)")
     run.add_argument(
         "--baseline",
         metavar="RUN_ID",
@@ -45,8 +51,9 @@ def _parser() -> argparse.ArgumentParser:
         "fail now and automate only what is new or changed",
     )
 
-    resume = sub.add_parser("resume", help="continue a paused or interrupted run")
+    resume = sub.add_parser("resume", help="continue a paused or interrupted run (applies review.yaml)")
     resume.add_argument("run_id")
+    resume.add_argument("--budget", type=float, metavar="USD", help="new cap on the whole run's LLM cost")
 
     report = sub.add_parser("report", help="re-render the documents from a run's last checkpoint")
     report.add_argument("run_id")
@@ -60,6 +67,14 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--truth", required=True, help="YAML with the known defects")
     evaluate.add_argument("--active", help="comma-separated ids active in the run (default: the `default: true` ones)")
 
+    export = sub.add_parser("export", help="write Xray / TestRail / Jira import files of a finished run")
+    export.add_argument("run_id")
+    export.add_argument("--project", default="QA", help="Jira / Xray project key (default QA)")
+
+    trend = sub.add_parser("trend", help="results of all runs and regress re-runs over time (runs/trend.md)")
+    trend.add_argument("--app", help="only this application (target name)")
+    trend.add_argument("--last", type=int, default=20, help="rows per application (default 20)")
+
     sub.add_parser("check", help="verify sandbox connectivity, firewall and credentials")
     return p
 
@@ -68,6 +83,7 @@ BASELINE_LISTS = (
     "requirements",
     "requirement_exclusions",
     "questions",
+    "answers",
     "test_cases",
     "retired_cases",
     "scripts",
@@ -93,7 +109,9 @@ async def _execute(args: argparse.Namespace, settings: Settings, engagement: Eng
     run_dir = settings.out_dir / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     sandbox = HttpSandboxApi(settings.sandbox_base, settings.sandbox_token)
-    graph = build_graph(settings, engagement, make_claude_runner(settings, run_dir / "transcripts"), sandbox)
+    budget = Budget(settings.budget_usd, settings.concurrency)
+    runner = make_claude_runner(settings, run_dir / "transcripts")
+    graph = build_graph(settings, engagement, runner, sandbox, budget)
 
     async with AsyncSqliteSaver.from_conn_string(str(run_dir / "checkpoints.sqlite")) as saver:
         pause = ["plan"] if getattr(args, "review_scope", False) else None
@@ -117,6 +135,19 @@ async def _execute(args: argparse.Namespace, settings: Settings, engagement: Eng
             initial = baseline_input(run_id, settings.out_dir / baseline)
         else:
             initial = {"run_id": run_id}
+        if args.command == "run" and settings.budget_usd:
+            initial["budget_usd"] = settings.budget_usd
+        if args.command == "resume":
+            snapshot = await app.aget_state(config)
+            if not snapshot.values:
+                print(f"no checkpoint for {run_id}", file=sys.stderr)
+                return 1
+            if not await _apply_review(app, config, snapshot, run_dir):
+                return 1
+            if settings.budget_usd:
+                await app.aupdate_state(config, {"budget_usd": settings.budget_usd})
+            budget.limit = settings.budget_usd or snapshot.values.get("budget_usd")
+            budget.sync(snapshot.values.get("sessions", []))
         await sandbox.activate(run_id, baseline if args.command == "run" else None)
         if args.command == "run":
             log.info("run %s: %s%s", run_id, engagement.base_url, f" (baseline {baseline})" if baseline else "")
@@ -128,14 +159,39 @@ async def _execute(args: argparse.Namespace, settings: Settings, engagement: Eng
         snapshot = await app.aget_state(config)
         if snapshot.next:
             write_report(run_dir, snapshot.values, engagement)
+            review = run_dir / "review.yaml"
+            if not review.exists():
+                review.write_bytes(review_template(snapshot.values, run_id).encode("utf-8"))
             print(
-                f"paused before {list(snapshot.next)}: review {run_dir / 'test-scope.md'}, "
-                f"then: qa-agent resume {run_id}"
+                f"paused before {list(snapshot.next)}: review {run_dir / 'test-scope.md'}, answer and edit "
+                f"{review}, then: qa-agent resume {run_id}"
             )
             return 0
         confirmed = [d for d in merge_defects(snapshot.values) if d["verdict"]["status"] == "confirmed"]
         print(f"report: {run_dir / 'report.md'} ({len(confirmed)} confirmed defect(s))")
         return 2 if confirmed else 0
+
+
+async def _apply_review(app: Any, config: dict[str, Any], snapshot: Any, run_dir: Path) -> bool:
+    """Apply runs/<id>/review.yaml to a run paused after the plan; False when the file is invalid."""
+    review = run_dir / "review.yaml"
+    if not review.exists():
+        return True
+    if not snapshot.next or not set(snapshot.next) <= {"author", "gate"}:
+        log.warning("review.yaml ignored: the run is not paused after the test scope (next: %s)", snapshot.next)
+        return True
+    try:
+        update, summary = apply_review(snapshot.values, review.read_text(encoding="utf-8"))
+    except ReviewError as exc:
+        print(f"{review} has errors, nothing applied:", file=sys.stderr)
+        for error in exc.errors:
+            print(f"- {error}", file=sys.stderr)
+        return False
+    if update:
+        await app.aupdate_state(config, update, as_node="plan")
+    review.replace(run_dir / "review.applied.yaml")
+    log.info("review applied: %s", ", ".join(summary) or "no changes")
+    return True
 
 
 async def _regress(args: argparse.Namespace, settings: Settings) -> int:
@@ -189,7 +245,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     for noisy in ("httpx", "httpcore", "mcp", "aiosqlite"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
-    settings = Settings.from_env(max_features=getattr(args, "max_features", None))
+    settings = Settings.from_env(
+        max_features=getattr(args, "max_features", None), budget_usd=getattr(args, "budget", None)
+    )
     if args.command == "check":
         return asyncio.run(_check(settings))
     if args.command == "eval":
@@ -200,6 +258,19 @@ def main(argv: list[str] | None = None) -> int:
             f"{score['confirmed_reports'] - len(score['false_positives'])}/{score['confirmed_reports']}, "
             f"guarded {score['guarded']}/{score['found']}: {settings.out_dir / args.run_id / 'eval.md'}"
         )
+        return 0
+    if args.command == "export":
+        run_dir = settings.out_dir / args.run_id
+        results_path = run_dir / "results.json"
+        if not results_path.exists():
+            print(f"{results_path} not found: finish the run (or `report` it) first", file=sys.stderr)
+            return 1
+        out = export_run(run_dir, json.loads(results_path.read_text(encoding="utf-8")), args.project)
+        print(f"export: {out} (see README.md there for the upload commands)")
+        return 0
+    if args.command == "trend":
+        apps = write_trend(settings.out_dir, args.last, args.app)
+        print(f"trend: {settings.out_dir / 'trend.md'} ({sum(len(v) for v in apps.values())} entries)")
         return 0
     if not settings.sandbox_token:
         print("SANDBOX_TOKEN is not set", file=sys.stderr)

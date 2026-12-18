@@ -28,13 +28,22 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
 from . import prompts
+from .budget import SKIPPED, Budget
 from .config import Engagement, Settings
 from .records import RECORD_LISTS, Collector
 from .report import write_report
 from .sandbox_api import SandboxApi
 from .session import SessionRunner, SessionSpec
 from .state import AuthorInput, ExploreInput, FixInput, MaintainInput, RunState, SessionLog, VerifyInput
-from .trace import active_cases, automated_by, features_of, requirements_of, scripts_of, uncovered_requirements
+from .trace import (
+    active_cases,
+    answers_of,
+    automated_by,
+    features_of,
+    requirements_of,
+    scripts_of,
+    uncovered_requirements,
+)
 
 log = logging.getLogger("qa_agent")
 
@@ -70,9 +79,14 @@ def context_text(state: RunState, limit: int = CONTEXT_LIMIT) -> str:
             )
     parts += [f"### {n['title']} ({n['phase']})\n{n['body']}" for n in state.get("notes", [])]
     questions = state.get("questions", [])
+    answers = answers_of(state)
     if questions:
-        parts.append("### Open questions (with the assumption tests use)")
-        parts += [f"- {q['question']} -> assumption: {q['assumption']}" for q in questions]
+        parts.append("### Questions (an operator answer overrides the assumption; tests follow the answer)")
+        parts += [
+            f"- Q{i} {q['question']} -> "
+            + (f"OPERATOR ANSWER: {answers[i]}" if i in answers else f"assumption: {q['assumption']}")
+            for i, q in enumerate(questions, 1)
+        ]
     defects = state.get("defects", [])
     if defects:
         parts.append("### Defects already reported")
@@ -138,7 +152,14 @@ def _merge_updates(*updates: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def build_graph(settings: Settings, engagement: Engagement, runner: SessionRunner, sandbox: SandboxApi) -> StateGraph:
+def build_graph(
+    settings: Settings,
+    engagement: Engagement,
+    runner: SessionRunner,
+    sandbox: SandboxApi,
+    budget: Budget | None = None,
+) -> StateGraph:
+    budget = budget or Budget(settings.budget_usd, settings.concurrency)
     docs = str(settings.docs_dir) if settings.docs_dir else None
     source = str(settings.source_dir) if settings.source_dir else None
     system = prompts.system_prompt(engagement.to_prompt(), engagement.language_name, docs, source)
@@ -151,14 +172,28 @@ def build_graph(settings: Settings, engagement: Engagement, runner: SessionRunne
         )
 
     async def run_session(phase: str, label: str, prompt: str, collector: Collector) -> dict[str, Any]:
+        grant = budget.acquire()
+        if grant is None:
+            log.warning("[%s] skipped: run budget $%.2f exhausted", label, budget.limit or 0)
+            skipped = SessionLog(
+                phase=phase, label=label, is_error=True, stop_reason=SKIPPED, result="budget exhausted"
+            )
+            return {**collector.as_update(), "sessions": [skipped.model_dump()]}
+        token, share = grant
         spec = SessionSpec(
-            phase=phase, label=label, system_prompt=system, prompt=prompt, max_turns=settings.max_turns.get(phase, 60)
+            phase=phase,
+            label=label,
+            system_prompt=system,
+            prompt=prompt,
+            max_turns=settings.max_turns.get(phase, 60),
+            budget_usd=share,
         )
         try:
             session_log = await runner(spec, collector)
         except Exception as exc:  # keep partial results; the run continues
             log.exception("[%s] session failed", label)
             session_log = SessionLog(phase=phase, label=label, is_error=True, result=f"{type(exc).__name__}: {exc}")
+        budget.release(token, session_log.cost_usd)
         update = collector.as_update()
         update["sessions"] = [session_log.model_dump()]
         return update
@@ -431,7 +466,7 @@ def build_graph(settings: Settings, engagement: Engagement, runner: SessionRunne
         pending = [d for d in dedupe_defects(state.get("defects", [])) if d["id"] not in done]
         if not pending:
             return "stabilize"
-        context = context_text({k: state.get(k, []) for k in ("features", "notes", "questions")})
+        context = context_text({k: state.get(k, []) for k in ("features", "notes", "questions", "answers")})
         log.info("[verify] %d defect(s) to verify", len(pending))
         return [Send("verify", {"defect": d, "context": context, "lane": lane}) for lane, d in enumerate(pending)]
 

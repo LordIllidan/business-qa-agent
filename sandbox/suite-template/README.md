@@ -15,4 +15,33 @@ pytest --base-url http://localhost:8080
 Copy this directory into the application's repository to keep it as a regression suite in CI.
 
 Fixtures (`conftest.py`): `account(role)` credentials, `unique(prefix)` collision-free test data,
-`cleanup(fn, *args)` teardown actions, `mailbox` e-mail checks (`wait_for(to=..., subject=...)`).
+`cleanup(fn, *args)` teardown actions, `mailbox` e-mail checks (`wait_for(to=..., subject=...)`),
+`axe` accessibility checks (below).
+
+## Browsers and mobile
+
+`pytest.ini` defaults to Chromium. Other browsers and phone emulation are pytest-playwright options:
+
+```bash
+playwright install firefox webkit
+pytest --browser chromium --browser firefox --browser webkit   # ids: test_x[chromium], test_x[firefox], ...
+pytest --browser chromium --device "iPhone 13"                 # viewport, user agent and touch of the device
+```
+
+The sandbox runs every browser listed in `target.yaml` (`browsers`) and, with `mobile_device`, one
+extra Chromium pass with that device; its results are reported as `test_x[chromium-mobile]`.
+
+## Accessibility (axe-core)
+
+`vendor/axe.min.js` is axe-core, added by the sandbox image (pinned version, checksum verified),
+so the suite needs no network to run it. Elsewhere set `QA_AXE_JS` to another copy; tests that use
+the `axe` fixture are skipped when the file is missing.
+
+```python
+@pytest.mark.case("TC-a11y-01")
+def test_checkout_is_accessible(page, axe) -> None:
+    page.goto("/checkout")
+    axe.assert_clean(page)                      # fails on serious/critical WCAG 2.1 A/AA violations
+    axe.assert_clean(page, min_impact="moderate", selector="form")
+    violations = axe.check(page, tags=["wcag2a"])   # [{id, impact, help, helpUrl, nodes}]
+```

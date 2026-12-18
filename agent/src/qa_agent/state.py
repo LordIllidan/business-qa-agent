@@ -13,7 +13,12 @@ from pydantic import BaseModel, Field
 
 Priority = Literal["P1", "P2", "P3"]
 Severity = Literal["blocker", "critical", "major", "minor", "trivial"]
-CaseKind = Literal["happy-path", "negative", "boundary", "permission", "state", "integration", "journey"]
+CaseKind = Literal[
+    "happy-path", "negative", "boundary", "permission", "state", "integration", "journey", "accessibility", "mobile"
+]
+# functional: business behaviour; accessibility: WCAG (axe or manual); compatibility: one browser
+# or the mobile device only.
+DefectCategory = Literal["functional", "accessibility", "compatibility"]
 # Where the expected result comes from: a requirement (cite it), behaviour observed in the
 # application without a requirement, or the agent's own inference. Only "requirement" is a
 # real oracle; the others are listed for human review because a test may be confirming a bug.
@@ -71,6 +76,12 @@ class Question(BaseModel):
     context: str = Field("", description="what you saw / what the documents say")
     assumption: str = Field(description="what the tests assume until someone answers")
     impact: str = Field("", description="what changes if the assumption is wrong")
+
+
+class Answer(BaseModel):
+    question: int = Field(description="1-based index into the run's questions (Q1 = the first)")
+    answer: str
+    by: str = "operator"
 
 
 class Maintenance(BaseModel):
@@ -131,6 +142,7 @@ class TestCase(BaseModel):
     oracle_note: str = Field("", description="for observed/inferred: why this expectation")
     rationale: str = ""
     automate: bool = True
+    reviewed: bool = Field(False, description="set by the operator review, never by the agent")
 
 
 class TestScript(BaseModel):
@@ -155,6 +167,7 @@ class Defect(BaseModel):
     actual: str
     requirement_refs: list[str] = Field(default_factory=list)
     oracle: Oracle = Field(description="requirement (cite requirement_refs), observed or inferred")
+    category: DefectCategory = "functional"
     action_ids: list[str] = Field(default_factory=list)
     screenshots: list[str] = Field(default_factory=list)
     test: str = ""
@@ -182,11 +195,13 @@ class SessionLog(BaseModel):
 
 class RunState(TypedDict, total=False):
     run_id: str
+    budget_usd: float
     baseline: dict
     notes: Annotated[list[dict], operator.add]
     requirements: Annotated[list[dict], operator.add]
     requirement_exclusions: Annotated[list[dict], operator.add]
     questions: Annotated[list[dict], operator.add]
+    answers: Annotated[list[dict], operator.add]
     features: Annotated[list[dict], operator.add]
     coverage: Annotated[list[dict], operator.add]
     test_data: Annotated[list[dict], operator.add]

@@ -71,3 +71,20 @@ defects:
     match:
       - '(ostatni|pust|opróżn|empty|last item|emptied).{0,160}(rabat|kod|discount|code)'
       - '(rabat|kod|discount|code).{0,160}(ostatni|pust|opróżn|empty|last item|emptied)'
+  - id: D9
+    title: Przycisk pomocy przy kodzie pocztowym nie ma dostępnej nazwy (WCAG 4.1.2)
+    requirement: US-8
+    feature_hint: checkout
+    default: false
+    match:
+      - '\b(button-name|wcag|axe|a11y)\b'
+      - '(dostępnoś[cć] (cyfrow|dla)|accessibility|czytnik(i|ów)? ekranu|screen reader|nazw[aęy] dostępn|dostępn[aej]{1,2} nazw|accessible name|aria-label)'
+      - '(przycisk|button|ikon|icon).{0,80}(pomoc|help|kod pocztow|postal).{0,80}(nazw|etykiet|label|name|opis)'
+  - id: D10
+    title: Na ekranie telefonu przycisk „Zamawiam i płacę” jest poza ekranem i nie da się złożyć zamówienia
+    requirement: US-9
+    feature_hint: checkout
+    default: false
+    match:
+      - '(mobil|telefon|smartfon|iphone|android|pixel|wąski|wąskim|small screen|narrow|viewport|responsyw|responsive|\b(390|375|414|480)\s?px).{0,160}(zamawiam|zamów|złoż|przycisk|button|place order|checkout|submit)'
+      - '(zamawiam i płacę|przycisk zamówienia|order button|place order|checkout button).{0,160}(mobil|telefon|smartfon|iphone|android|wąsk|small screen|narrow|viewport|poza ekran|off-?screen|off-?canvas|outside (of )?the viewport|niewidoczn|niedostępn)'

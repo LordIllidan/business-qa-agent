@@ -23,6 +23,7 @@ from .config import Engagement
 from .trace import (
     STATUS_ORDER,
     active_cases,
+    answers_of,
     automated_by,
     cases_to_review,
     features_of,
@@ -84,6 +85,10 @@ TEXT = {
         "Do czasu odpowiedzi testy przyjmują podane założenie.",
         "question": "Pytanie",
         "assumption": "Założenie",
+        "answer": "Odpowiedź operatora",
+        "budget": "budżet",
+        "variants": "Przeglądarki",
+        "budget_skipped": "pominięte sesje (wyczerpany budżet)",
         "impact": "Wpływ",
         "review": "Przypadki do potwierdzenia",
         "review_hint": "Oczekiwany rezultat nie wynika z wymagań (zaobserwowane zachowanie albo wniosek agenta). "
@@ -179,6 +184,10 @@ TEXT = {
         "questions_hint": "The documents are silent or ambiguous. Until answered, the tests use the stated assumption.",
         "question": "Question",
         "assumption": "Assumption",
+        "answer": "Operator answer",
+        "budget": "budget",
+        "variants": "Browsers",
+        "budget_skipped": "sessions skipped (budget exhausted)",
         "impact": "Impact",
         "review": "Cases to confirm",
         "review_hint": "The expected result does not come from a requirement (observed behaviour or the agent's "
@@ -320,13 +329,17 @@ def questions_md(state: dict[str, Any], t: dict[str, str]) -> list[str]:
     questions = state.get("questions", [])
     if not questions:
         return []
+    answers = answers_of(state)
     lines = [f"## {t['questions']}", "", t["questions_hint"], ""]
     for i, q in enumerate(questions, 1):
         about = ", ".join(x for x in (q.get("requirement_id"), q.get("feature_id")) if x)
         lines += [f"{i}. **{q['question']}**" + (f" ({about})" if about else "")]
         if q.get("context"):
             lines.append(f"   - {q['context']}")
-        lines.append(f"   - {t['assumption']}: {q['assumption']}")
+        if i in answers:
+            lines.append(f"   - {t['answer']}: {answers[i]}")
+        else:
+            lines.append(f"   - {t['assumption']}: {q['assumption']}")
         if q.get("impact"):
             lines.append(f"   - {t['impact']}: {q['impact']}")
     return [*lines, ""]
@@ -414,6 +427,7 @@ def defects_md(defects: list[dict[str, Any]], engagement: Engagement, t: dict[st
             evidence.append(f"`suite/tests/{d['test'].removeprefix('tests/')}`")
         steps = v.get("reproduction") or d["steps"]
         case = f" · {d['case_id']}" if d.get("case_id") else ""
+        case += f" · {d['category']}" if d.get("category", "functional") != "functional" else ""
         lines += [
             f"## {d['id']}: {d['title']}",
             "",
@@ -474,6 +488,14 @@ def report_md(state: dict[str, Any], defects: list[dict[str, Any]], engagement: 
         f"{counts['failing']} {t['failing']} |",
         f"| {t['confirmed']} | {len(by_status['confirmed'])} |",
     ]
+    variants = sorted({x.get("variant") for x in tests if x.get("variant")})
+    if len(variants) > 1:
+        per = [
+            f"{v}: {sum(x.get('variant') == v and x['status'] == 'passing' for x in tests)}/"
+            f"{sum(x.get('variant') == v for x in tests)}"
+            for v in variants
+        ]
+        rows.append(f"| {t['variants']} | {', '.join(per)} {t['passing']} |")
     if trace:
         covered = sum(r["status"] not in ("uncovered",) for r in trace)
         met = sum(r["status"] == "passing" for r in trace)
@@ -490,7 +512,12 @@ def report_md(state: dict[str, Any], defects: list[dict[str, Any]], engagement: 
         rows.append(
             f"| {t['baseline']} | `{baseline['run_id']}`: {len(baseline.get('failing', []))} {t['baseline_failing']} |"
         )
-    rows.append(f"| {t['cost']} | ${cost:.2f} ({len(sessions)} sessions) |")
+    limit = state.get("budget_usd")
+    spent = f"${cost:.2f}" + (f" / {t['budget']} ${limit:.2f}" if limit else "")
+    rows.append(f"| {t['cost']} | {spent} ({len(sessions)} sessions) |")
+    skipped = [s["label"] for s in sessions if s.get("stop_reason") == "budget"]
+    if skipped:
+        rows.append(f"| {t['budget_skipped']} | {len(skipped)}: {', '.join(skipped)} |")
     lines = [
         f"# {t['report']}: {engagement.name}",
         "",
@@ -622,6 +649,7 @@ def write_report(out_dir: Path, state: dict[str, Any], engagement: Engagement) -
         "requirements",
         "requirement_exclusions",
         "questions",
+        "answers",
         "coverage",
         "test_data",
         "test_cases",
@@ -642,5 +670,6 @@ def write_report(out_dir: Path, state: dict[str, Any], engagement: Engagement) -
         "stability": state.get("stability"),
         "lint": state.get("lint"),
         "baseline": state.get("baseline"),
+        "budget_usd": state.get("budget_usd"),
     }
     write("results.json", json.dumps(results, indent=2, ensure_ascii=False))

@@ -51,6 +51,13 @@ reset:
 mailbox:
   url: http://mailpit:8025
 
+# Optional: browsers the regression suite runs in (chromium, firefox, webkit; default chromium).
+# Test ids end with the browser: tests/test_cart.py::test_add[firefox].
+browsers: [chromium]
+# Optional: a Playwright device name (e.g. "iPhone 13", "Pixel 7") for one extra Chromium pass of
+# the suite with that device's viewport, user agent and touch; reported as [chromium-mobile].
+# mobile_device: "iPhone 13"
+
 # Optional: what this run should concentrate on (a release, a module, a change).
 focus: ""
 

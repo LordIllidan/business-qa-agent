@@ -22,6 +22,7 @@ import yaml
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+BROWSERS = ("chromium", "firefox", "webkit")
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,10 @@ class Scope:
     actions_per_minute: int = 120
     reset: ResetHook | None = None
     mailbox_url: str | None = None
+    # Browsers the regression suite runs in, and an optional Playwright device name for one extra
+    # mobile pass (chromium with the device's viewport, user agent and touch).
+    browsers: list[str] = field(default_factory=lambda: ["chromium"])
+    mobile_device: str | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> Scope:
@@ -102,6 +107,9 @@ class Scope:
             if not host:
                 raise ValueError(f"mailbox url without host: {scope.mailbox_url!r}")
             scope._add(host)
+        scope.browsers = parse_browsers(data.get("browsers"))
+        device = data.get("mobile_device")
+        scope.mobile_device = (str(device).strip() or None) if device else None
         return scope
 
     def _add(self, entry: str) -> None:
@@ -146,6 +154,23 @@ class Scope:
 
     def excluded_path(self, path: str) -> str | None:
         return next((prefix for prefix in self.exclude_paths if path.startswith(prefix)), None)
+
+
+def parse_browsers(value: object) -> list[str]:
+    """`browsers` of target.yaml: a list (or one name) of chromium/firefox/webkit, default chromium."""
+    if value is None or value == []:
+        return ["chromium"]
+    names = [value] if isinstance(value, str) else value
+    if not isinstance(names, list):
+        raise ValueError(f"`browsers` must be a list, got {value!r}")
+    out: list[str] = []
+    for name in names:
+        browser = str(name).strip().lower()
+        if browser not in BROWSERS:
+            raise ValueError(f"unknown browser {name!r} (use {', '.join(BROWSERS)})")
+        if browser not in out:
+            out.append(browser)
+    return out
 
 
 def _accounts(entries: list[dict]) -> list[Account]:
